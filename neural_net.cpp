@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <string>
 #include <fstream>
+#include <filesystem>
+#include <sstream>
 
 /**
  * ============================================================================
@@ -96,19 +98,392 @@ public:
  * Represents a Multi-Layer Perceptron (MLP) supporting feedforward and backpropagation.
  * ============================================================================
  */
+// -----------------------------------------------------------------------------
+// resolve_dataset_file
+//
+// This helper solves one common project problem: the same code may be run from
+// different directories. The function checks a few likely file locations in order:
+// 1. data/<dataset>/<file>
+// 2. <dataset>/<file>
+// 3. legacy project folder names
+//
+// This keeps the project flexible without forcing every user to run from one
+// exact working directory.
+// -----------------------------------------------------------------------------
+std::string resolve_dataset_file(const std::string& data_dir,
+                                const std::string& dataset_name,
+                                const std::string& file_name) {
+    const std::string primary = data_dir + "/" + dataset_name + "/" + file_name;
+    if (std::filesystem::exists(primary)) {
+        return primary;
+    }
+
+    const std::string legacy = dataset_name + "/" + file_name;
+    if (std::filesystem::exists(legacy)) {
+        return legacy;
+    }
+
+    const std::string root_legacy = "indian-railways-predict-train-delay/" + file_name;
+    if (std::filesystem::exists(root_legacy)) {
+        return root_legacy;
+    }
+
+    return primary;
+}
+
+// -----------------------------------------------------------------------------
+// TrainingConfig
+//
+// This struct holds all runtime options for the model. It is intentionally simple:
+// it stores dataset paths, hyperparameters, and the mode in which the program runs.
+// The object is then filled from config.json and can also be overridden by CLI args.
+// -----------------------------------------------------------------------------
 struct TrainingConfig {
     std::string mode = "trainval";
-    std::string train_csv = "indian-railways-predict-train-delay/ir_train.csv";
-    std::string test_csv = "indian-railways-predict-train-delay/ir_test.csv";
+    std::string data_dir = "data";
+    std::string dataset_name = "railways";
+    std::string train_csv = resolve_dataset_file("data", "railways", "ir_train.csv");
+    std::string test_csv = resolve_dataset_file("data", "railways", "ir_test.csv");
+    std::string target_column = "is_delayed";
     std::string excluded_group = "";
     std::string prediction_output = "predictions.csv";
+    std::string model_output = "model_export.json";
     size_t max_samples = 10000;
     int epochs = 30;
     int batch_size = 32;
     double learning_rate = 0.5;
     int hidden_width = 16;
     int hidden_layers = 1;
+    data_prep::DatasetSchema schema = data_prep::get_default_railway_schema();
 };
+
+std::string trim_json_value(const std::string& value) {
+    std::string result = value;
+    while (!result.empty() && (result.front() == ' ' || result.front() == '\t' || result.front() == '\n' || result.front() == '\r')) {
+        result.erase(result.begin());
+    }
+    while (!result.empty() && (result.back() == ' ' || result.back() == '\t' || result.back() == '\n' || result.back() == '\r')) {
+        result.pop_back();
+    }
+    return result;
+}
+
+void validate_required_path(const std::string& path, const std::string& label) {
+    if (path.empty()) {
+        throw std::runtime_error("Missing value for " + label + ".");
+    }
+    if (!std::filesystem::exists(path)) {
+        throw std::runtime_error(label + " not found: " + path);
+    }
+}
+
+void validate_positive_int(const std::string& name, int value, int minimum) {
+    if (value < minimum) {
+        throw std::runtime_error(name + " must be >= " + std::to_string(minimum) + ", got " + std::to_string(value) + ".");
+    }
+}
+
+void validate_positive_size(const std::string& name, size_t value, size_t minimum) {
+    if (value < minimum) {
+        throw std::runtime_error(name + " must be >= " + std::to_string(minimum) + ", got " + std::to_string(value) + ".");
+    }
+}
+
+void validate_learning_rate(double value) {
+    if (value <= 0.0 || value > 1.0) {
+        throw std::runtime_error("learning rate must be in the range (0, 1], got " + std::to_string(value) + ".");
+    }
+}
+
+std::string extract_json_value(const std::string& json_text, const std::string& key) {
+    const std::string needle = "\"" + key + "\"";
+    const auto start = json_text.find(needle);
+    if (start == std::string::npos) {
+        return "";
+    }
+
+    const auto colon = json_text.find(':', start + needle.size());
+    if (colon == std::string::npos) {
+        return "";
+    }
+
+    size_t value_pos = colon + 1;
+    while (value_pos < json_text.size() &&
+           (json_text[value_pos] == ' ' || json_text[value_pos] == '\t' || json_text[value_pos] == '\n' || json_text[value_pos] == '\r')) {
+        ++value_pos;
+    }
+
+    if (value_pos >= json_text.size()) {
+        return "";
+    }
+
+    if (json_text[value_pos] == '"') {
+        ++value_pos;
+        size_t end = value_pos;
+        while (end < json_text.size()) {
+            if (json_text[end] == '\\' && end + 1 < json_text.size()) {
+                end += 2;
+                continue;
+            }
+            if (json_text[end] == '"') {
+                break;
+            }
+            ++end;
+        }
+        if (end >= json_text.size()) {
+            return "";
+        }
+        return json_text.substr(value_pos, end - value_pos);
+    }
+
+    size_t end = value_pos;
+    while (end < json_text.size() && json_text[end] != ',' && json_text[end] != '}') {
+        ++end;
+    }
+    return trim_json_value(json_text.substr(value_pos, end - value_pos));
+}
+
+std::vector<std::string> extract_json_string_array(const std::string& json_text, const std::string& key) {
+    const std::string needle = "\"" + key + "\"";
+    const auto start = json_text.find(needle);
+    if (start == std::string::npos) {
+        return {};
+    }
+
+    const auto bracket = json_text.find('[', start + needle.size());
+    if (bracket == std::string::npos) {
+        return {};
+    }
+
+    std::vector<std::string> values;
+    size_t index = bracket + 1;
+    while (index < json_text.size()) {
+        while (index < json_text.size() && (json_text[index] == ' ' || json_text[index] == '\t' || json_text[index] == '\n' || json_text[index] == '\r')) {
+            ++index;
+        }
+        if (index >= json_text.size() || json_text[index] == ']') {
+            break;
+        }
+        if (json_text[index] == '"') {
+            ++index;
+            size_t value_start = index;
+            while (index < json_text.size()) {
+                if (json_text[index] == '\\' && index + 1 < json_text.size()) {
+                    index += 2;
+                    continue;
+                }
+                if (json_text[index] == '"') {
+                    break;
+                }
+                ++index;
+            }
+            values.emplace_back(json_text.substr(value_start, index - value_start));
+            if (index < json_text.size() && json_text[index] == '"') {
+                ++index;
+            }
+        }
+        while (index < json_text.size() && json_text[index] != ',' && json_text[index] != ']') {
+            ++index;
+        }
+        if (index < json_text.size() && json_text[index] == ',') {
+            ++index;
+        }
+    }
+    return values;
+}
+
+std::vector<double> extract_json_double_array(const std::string& json_text, const std::string& key) {
+    const std::string needle = "\"" + key + "\"";
+    const auto start = json_text.find(needle);
+    if (start == std::string::npos) {
+        return {};
+    }
+
+    const auto bracket = json_text.find('[', start + needle.size());
+    if (bracket == std::string::npos) {
+        return {};
+    }
+
+    std::vector<double> values;
+    size_t index = bracket + 1;
+    while (index < json_text.size()) {
+        while (index < json_text.size() && (json_text[index] == ' ' || json_text[index] == '\t' || json_text[index] == '\n' || json_text[index] == '\r')) {
+            ++index;
+        }
+        if (index >= json_text.size() || json_text[index] == ']') {
+            break;
+        }
+        size_t value_start = index;
+        while (index < json_text.size() && json_text[index] != ',' && json_text[index] != ']') {
+            ++index;
+        }
+        const std::string value = trim_json_value(json_text.substr(value_start, index - value_start));
+        if (!value.empty()) {
+            values.push_back(std::stod(value));
+        }
+        if (index < json_text.size() && json_text[index] == ',') {
+            ++index;
+        }
+    }
+    return values;
+}
+
+// -----------------------------------------------------------------------------
+// apply_json_config
+//
+// The configuration file is the project’s main user interface for experiment setup.
+// Instead of hardcoding values in C++, we read them from JSON and assign them into
+// the runtime configuration object. This keeps the workflow reproducible and easy to
+// adjust for different datasets or experiments.
+// -----------------------------------------------------------------------------
+void apply_json_config(const std::string& config_path, TrainingConfig& config) {
+    std::ifstream file(config_path);
+    if (!file) {
+        throw std::runtime_error("Could not open config file: " + config_path);
+    }
+
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    const std::string json_text = buffer.str();
+    if (json_text.empty()) {
+        throw std::runtime_error("Config file is empty: " + config_path);
+    }
+
+    const std::string model_output_value = extract_json_value(json_text, "model_output");
+    if (!model_output_value.empty()) {
+        config.model_output = model_output_value;
+    }
+
+    const std::string mode_value = extract_json_value(json_text, "mode");
+    if (!mode_value.empty()) {
+        config.mode = mode_value;
+    }
+
+    const std::string data_dir_value = extract_json_value(json_text, "data_dir");
+    if (!data_dir_value.empty()) {
+        config.data_dir = data_dir_value;
+    }
+
+    const std::string dataset_name_value = extract_json_value(json_text, "dataset_name");
+    if (!dataset_name_value.empty()) {
+        config.dataset_name = dataset_name_value;
+    }
+
+    const std::string target_value = extract_json_value(json_text, "target_column");
+    if (!target_value.empty()) {
+        config.target_column = target_value;
+        config.schema.target_column = target_value;
+    }
+
+    const auto binary_columns = extract_json_string_array(json_text, "binary_columns");
+    if (!binary_columns.empty()) {
+        config.schema.binary_columns = binary_columns;
+    }
+    const auto cyclical_columns = extract_json_string_array(json_text, "cyclical_columns");
+    if (!cyclical_columns.empty()) {
+        config.schema.cyclical_columns = cyclical_columns;
+    }
+    const auto continuous_columns = extract_json_string_array(json_text, "continuous_columns");
+    if (!continuous_columns.empty()) {
+        config.schema.continuous_columns = continuous_columns;
+    }
+    const auto categorical_columns = extract_json_string_array(json_text, "categorical_columns");
+    if (!categorical_columns.empty()) {
+        config.schema.categorical_columns = categorical_columns;
+    }
+    const auto ignore_columns = extract_json_string_array(json_text, "ignore_columns");
+    if (!ignore_columns.empty()) {
+        config.schema.ignore_columns = ignore_columns;
+    }
+    const auto cyclical_periods = extract_json_double_array(json_text, "cyclical_periods");
+    if (!cyclical_periods.empty()) {
+        config.schema.cyclical_periods = cyclical_periods;
+    }
+
+    const std::string train_value = extract_json_value(json_text, "train_csv");
+    if (!train_value.empty()) {
+        config.train_csv = train_value;
+    }
+
+    const std::string test_value = extract_json_value(json_text, "test_csv");
+    if (!test_value.empty()) {
+        config.test_csv = test_value;
+    }
+
+    const std::string max_samples_value = extract_json_value(json_text, "max_samples");
+    if (!max_samples_value.empty()) {
+        config.max_samples = static_cast<size_t>(std::stoull(max_samples_value));
+    }
+
+    const std::string epochs_value = extract_json_value(json_text, "epochs");
+    if (!epochs_value.empty()) {
+        config.epochs = std::stoi(epochs_value);
+    }
+
+    const std::string batch_size_value = extract_json_value(json_text, "batch_size");
+    if (!batch_size_value.empty()) {
+        config.batch_size = std::stoi(batch_size_value);
+    }
+
+    const std::string lr_value = extract_json_value(json_text, "lr");
+    if (!lr_value.empty()) {
+        config.learning_rate = std::stod(lr_value);
+    }
+
+    const std::string hidden_width_value = extract_json_value(json_text, "hidden_width");
+    if (!hidden_width_value.empty()) {
+        config.hidden_width = std::stoi(hidden_width_value);
+    }
+
+    const std::string hidden_layers_value = extract_json_value(json_text, "hidden_layers");
+    if (!hidden_layers_value.empty()) {
+        config.hidden_layers = std::stoi(hidden_layers_value);
+    }
+
+    const std::string excluded_value = extract_json_value(json_text, "excluded_group");
+    if (!excluded_value.empty()) {
+        config.excluded_group = excluded_value;
+    }
+
+    const std::string prediction_output_value = extract_json_value(json_text, "prediction_output");
+    if (!prediction_output_value.empty()) {
+        config.prediction_output = prediction_output_value;
+    }
+
+    if (config.model_output.empty()) {
+        config.model_output = "model_export.json";
+    }
+
+    if (config.train_csv.empty()) {
+        config.train_csv = resolve_dataset_file(config.data_dir, config.dataset_name, "ir_train.csv");
+    }
+    if (config.test_csv.empty()) {
+        config.test_csv = resolve_dataset_file(config.data_dir, config.dataset_name, "ir_test.csv");
+    }
+
+    if (config.mode != "trainval" && config.mode != "test" && config.mode != "predict") {
+        throw std::runtime_error("Unsupported mode '" + config.mode + "'. Allowed modes: trainval, test, predict.");
+    }
+
+    if (config.train_csv.empty()) {
+        throw std::runtime_error("No train CSV configured. Check config.json or pass --train.");
+    }
+    if (config.test_csv.empty()) {
+        throw std::runtime_error("No test CSV configured. Check config.json or pass --test.");
+    }
+
+    validate_required_path(config.train_csv, "Train CSV");
+    if (config.mode != "predict") {
+        validate_required_path(config.test_csv, "Test CSV");
+    }
+
+    validate_positive_int("epochs", config.epochs, 1);
+    validate_positive_int("batch_size", config.batch_size, 1);
+    validate_positive_int("hidden_width", config.hidden_width, 1);
+    validate_positive_int("hidden_layers", config.hidden_layers, 1);
+    validate_learning_rate(config.learning_rate);
+    validate_positive_size("max_samples", config.max_samples, 1);
+}
 
 // JSON-like config usage:
 // TrainingConfig config {
@@ -125,6 +500,13 @@ struct TrainingConfig {
 //     1
 // };
 
+// -----------------------------------------------------------------------------
+// NeuralNetwork
+//
+// This is the main model object. It contains a sequence of dense layers, each of
+// which learns a linear transform followed by a sigmoid activation. The model is a
+// feedforward neural network used for binary classification.
+// -----------------------------------------------------------------------------
 class NeuralNetwork {
 private:
     std::vector<Layer> layers; // Sequence of connected dense layers
@@ -137,7 +519,13 @@ public:
      *                 means 2 inputs, 1 hidden layer with 4 nodes, 1 output node.
      */
     NeuralNetwork(const std::vector<int>& topology) {
+        if (topology.empty()) {
+            throw std::invalid_argument("Network topology cannot be empty.");
+        }
         for (size_t i = 0; i < topology.size() - 1; ++i) {
+            if (topology[i] <= 0 || topology[i + 1] <= 0) {
+                throw std::invalid_argument("All topology dimensions must be positive. Received invalid network shape.");
+            }
             layers.emplace_back(topology[i], topology[i + 1]);
         }
     }
@@ -150,12 +538,34 @@ public:
      * @return std::vector<Vector> Activations at every layer index 0..L
      *         where index 0 is the raw input vector itself.
      */
+    // -------------------------------------------------------------------------
+    // forward
+    //
+    // A forward pass computes the activations layer by layer. For each neuron we do:
+    //   z = W * x + b
+    //   a = sigmoid(z)
+    //
+    // This is the prediction path: the input vector flows through the network and
+    // eventually produces a probability-like output in the final layer.
+    // -------------------------------------------------------------------------
     std::vector<Vector> forward(const Vector& input) const {
+        if (layers.empty()) {
+            throw std::runtime_error("Cannot forward-propagate: network has no layers.");
+        }
+        if (static_cast<int>(input.size()) != layers.front().input_dim) {
+            throw std::runtime_error("Input dimension mismatch: expected " + std::to_string(layers.front().input_dim) +
+                " features, got " + std::to_string(input.size()) + ".");
+        }
+
         std::vector<Vector> activations;
         activations.push_back(input); // Layer 0 activation is the raw input
 
         Vector current = input;
         for (const auto& layer : layers) {
+            if (static_cast<int>(current.size()) != layer.input_dim) {
+                throw std::runtime_error("Layer input mismatch: expected " + std::to_string(layer.input_dim) +
+                    " values, got " + std::to_string(current.size()) + ".");
+            }
             Vector next(layer.output_dim, 0.0);
             for (int i = 0; i < layer.output_dim; ++i) {
                 // Compute linear combination z = b_i + sum(W_ij * x_j)
@@ -183,6 +593,138 @@ public:
         return forward(input).back();
     }
 
+    // -------------------------------------------------------------------------
+    // export_layer_weights / export_layer_biases
+    //
+    // These helpers turn the trained network into a portable JSON artifact. The
+    // export is meant to preserve the exact learned parameters and the feature order
+    // so the model can be inspected or reused later.
+    // -------------------------------------------------------------------------
+    std::vector<std::vector<double>> export_layer_weights() const {
+        std::vector<std::vector<double>> exported;
+        exported.reserve(layers.size());
+        for (const auto& layer : layers) {
+            std::vector<double> flat;
+            flat.reserve(static_cast<size_t>(layer.output_dim) * static_cast<size_t>(layer.input_dim));
+            for (int i = 0; i < layer.output_dim; ++i) {
+                for (int j = 0; j < layer.input_dim; ++j) {
+                    flat.push_back(layer.weights[i][j]);
+                }
+            }
+            exported.push_back(flat);
+        }
+        return exported;
+    }
+
+    std::vector<std::vector<double>> export_layer_biases() const {
+        std::vector<std::vector<double>> exported;
+        exported.reserve(layers.size());
+        for (const auto& layer : layers) {
+            exported.push_back(layer.biases);
+        }
+        return exported;
+    }
+
+    // -------------------------------------------------------------------------
+    // export_model
+    //
+    // This writes the model to disk in a machine-readable JSON format. It includes:
+    // - the target column name
+    // - the source CSV used
+    // - training metadata
+    // - feature names in order
+    // - weight and bias matrices for each layer
+    //
+    // This is important because a model without feature metadata is hard to explain
+    // and hard to reuse correctly on new data.
+    // -------------------------------------------------------------------------
+    void export_model(const std::string& output_path,
+                      const std::vector<std::string>& feature_names,
+                      const std::string& target_name,
+                      const std::string& source_csv,
+                      const std::string& excluded_group,
+                      int epochs,
+                      int hidden_width,
+                      int hidden_layers,
+                      double learning_rate) const {
+        const auto weights = export_layer_weights();
+        const auto biases = export_layer_biases();
+        std::vector<int> topology;
+        topology.reserve(layers.size() + 1);
+        topology.push_back(layers.empty() ? 0 : layers.front().input_dim);
+        for (const auto& layer : layers) {
+            topology.push_back(layer.output_dim);
+        }
+
+        std::ofstream out(output_path);
+        if (!out) {
+            throw std::runtime_error("Could not open model export file: " + output_path);
+        }
+
+        auto escape_json = [](const std::string& value) {
+            std::string escaped;
+            for (char ch : value) {
+                switch (ch) {
+                    case '\\': escaped += "\\\\"; break;
+                    case '"': escaped += "\\\""; break;
+                    case '\n': escaped += "\\n"; break;
+                    case '\r': escaped += "\\r"; break;
+                    case '\t': escaped += "\\t"; break;
+                    default: escaped += ch; break;
+                }
+            }
+            return escaped;
+        };
+
+        out << "{\n";
+        out << "  \"target_name\": \"" << escape_json(target_name) << "\",\n";
+        out << "  \"source_csv\": \"" << escape_json(source_csv) << "\",\n";
+        out << "  \"excluded_group\": \"" << escape_json(excluded_group) << "\",\n";
+        out << "  \"epochs\": " << epochs << ",\n";
+        out << "  \"learning_rate\": " << std::setprecision(10) << learning_rate << ",\n";
+        out << "  \"hidden_width\": " << hidden_width << ",\n";
+        out << "  \"hidden_layers\": " << hidden_layers << ",\n";
+        out << "  \"topology\": [";
+        for (size_t i = 0; i < topology.size(); ++i) {
+            if (i > 0) out << ", ";
+            out << topology[i];
+        }
+        out << "],\n";
+        out << "  \"feature_names\": [\n";
+        for (size_t i = 0; i < feature_names.size(); ++i) {
+            out << "    \"" << escape_json(feature_names[i]) << "\"";
+            if (i + 1 < feature_names.size()) out << ",";
+            out << "\n";
+        }
+        out << "  ],\n";
+        out << "  \"weights\": [\n";
+        for (size_t layer_index = 0; layer_index < weights.size(); ++layer_index) {
+            out << "    [";
+            for (size_t j = 0; j < weights[layer_index].size(); ++j) {
+                if (j > 0) out << ", ";
+                out << std::setprecision(15) << weights[layer_index][j];
+            }
+            out << "]";
+            if (layer_index + 1 < weights.size()) out << ",";
+            out << "\n";
+        }
+        out << "  ],\n";
+        out << "  \"biases\": [\n";
+        for (size_t layer_index = 0; layer_index < biases.size(); ++layer_index) {
+            out << "    [";
+            for (size_t j = 0; j < biases[layer_index].size(); ++j) {
+                if (j > 0) out << ", ";
+                out << std::setprecision(15) << biases[layer_index][j];
+            }
+            out << "]";
+            if (layer_index + 1 < biases.size()) out << ",";
+            out << "\n";
+        }
+        out << "  ]\n";
+        out << "}\n";
+        out.close();
+    }
+
     /**
      * @brief Trains the network on a single sample using Backpropagation and Stochastic Gradient Descent.
      * 
@@ -205,7 +747,26 @@ public:
      * @param learning_rate Step size for gradient descent (eta)
      * @return double Calculated sample loss (MSE)
      */
+    // -------------------------------------------------------------------------
+    // train_sample
+    //
+    // This is the learning step. It performs one forward pass, computes an error,
+    // propagates that error backward through the network, and updates the weights.
+    // In other words, it is the core mechanism by which the model learns from data.
+    // -------------------------------------------------------------------------
     double train_sample(const Vector& input, const Vector& target, double learning_rate) {
+        if (learning_rate <= 0.0 || learning_rate > 1.0) {
+            throw std::invalid_argument("learning_rate must be in the range (0, 1].");
+        }
+        if (input.size() != static_cast<size_t>(layers.front().input_dim)) {
+            throw std::runtime_error("Training input size mismatch: expected " + std::to_string(layers.front().input_dim) +
+                " features, got " + std::to_string(input.size()) + ".");
+        }
+        if (target.size() != static_cast<size_t>(layers.back().output_dim)) {
+            throw std::runtime_error("Target size mismatch: expected " + std::to_string(layers.back().output_dim) +
+                " outputs, got " + std::to_string(target.size()) + ".");
+        }
+
         // Step 1: Forward pass to get activations at all layers
         auto activations = forward(input);
         int num_layers = layers.size();
@@ -258,50 +819,106 @@ public:
     }
 };
 
+// -----------------------------------------------------------------------------
+// main
+//
+// This is the entry point for the whole project. The program:
+// 1. loads configuration from config.json or CLI arguments
+// 2. prepares the dataset using the schema-driven pipeline
+// 3. builds the neural network topology
+// 4. trains it for the requested number of epochs
+// 5. evaluates on validation or test data
+// 6. exports the trained model and prediction output
+// -----------------------------------------------------------------------------
 int main(int argc, char* argv[]) {
     std::cout << "==================================================" << std::endl;
-    std::cout << "       Indian Railways Delay Classifier v1.0      " << std::endl;
+    std::cout << "      Generic Neural Network Trainer / Evaluator    " << std::endl;
     std::cout << "==================================================" << std::endl << std::endl;
 
-    TrainingConfig config;
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--mode" && i + 1 < argc) {
-            config.mode = argv[++i];
-        } else if (arg == "--train" && i + 1 < argc) {
-            config.train_csv = argv[++i];
-        } else if (arg == "--test" && i + 1 < argc) {
-            config.test_csv = argv[++i];
-        } else if (arg == "--max-samples" && i + 1 < argc) {
-            config.max_samples = std::stoull(argv[++i]);
-        } else if (arg == "--epochs" && i + 1 < argc) {
-            config.epochs = std::stoi(argv[++i]);
-        } else if (arg == "--batch-size" && i + 1 < argc) {
-            config.batch_size = std::stoi(argv[++i]);
-        } else if (arg == "--lr" && i + 1 < argc) {
-            config.learning_rate = std::stod(argv[++i]);
-        } else if (arg == "--hidden-width" && i + 1 < argc) {
-            config.hidden_width = std::stoi(argv[++i]);
-        } else if (arg == "--hidden-layers" && i + 1 < argc) {
-            config.hidden_layers = std::stoi(argv[++i]);
-        } else if (arg == "--exclude" && i + 1 < argc) {
-            config.excluded_group = argv[++i];
-        } else if (arg == "--output" && i + 1 < argc) {
-            config.prediction_output = argv[++i];
-        } else if (i == 1 && config.mode == "trainval") {
-            config.train_csv = arg;
-            if (argc > 2) config.max_samples = std::stoull(argv[2]);
-            if (argc > 3) config.epochs = std::stoi(argv[3]);
-            if (argc > 4) config.learning_rate = std::stod(argv[4]);
-            if (argc > 5) config.hidden_width = std::stoi(argv[5]);
-            if (argc > 6) config.hidden_layers = std::stoi(argv[6]);
-            if (argc > 7) config.excluded_group = argv[7];
-            break;
-        }
-    }
-
     try {
+        TrainingConfig config;
+
+        std::string config_path = "config.json";
+        if (std::filesystem::exists(config_path)) {
+            apply_json_config(config_path, config);
+        }
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help") {
+                std::cout << "Usage: neural_net.exe [--config path] [--mode trainval|test|predict] [--train path] [--test path] [--epochs N] [--batch-size N] [--lr value] [--hidden-width N] [--hidden-layers N] [--exclude time|operational|numeric] [--output path] [--model-output path]" << std::endl;
+                return 0;
+            }
+            if (arg == "--config" && i + 1 < argc) {
+                config_path = argv[++i];
+                apply_json_config(config_path, config);
+            } else if (arg == "--mode" && i + 1 < argc) {
+                config.mode = argv[++i];
+            } else if (arg == "--data-dir" && i + 1 < argc) {
+                config.data_dir = argv[++i];
+            } else if (arg == "--dataset" && i + 1 < argc) {
+                config.dataset_name = argv[++i];
+            } else if (arg == "--train" && i + 1 < argc) {
+                config.train_csv = argv[++i];
+            } else if (arg == "--test" && i + 1 < argc) {
+                config.test_csv = argv[++i];
+            } else if (arg == "--max-samples" && i + 1 < argc) {
+                config.max_samples = std::stoull(argv[++i]);
+            } else if (arg == "--epochs" && i + 1 < argc) {
+                config.epochs = std::stoi(argv[++i]);
+            } else if (arg == "--batch-size" && i + 1 < argc) {
+                config.batch_size = std::stoi(argv[++i]);
+            } else if (arg == "--lr" && i + 1 < argc) {
+                config.learning_rate = std::stod(argv[++i]);
+            } else if (arg == "--hidden-width" && i + 1 < argc) {
+                config.hidden_width = std::stoi(argv[++i]);
+            } else if (arg == "--hidden-layers" && i + 1 < argc) {
+                config.hidden_layers = std::stoi(argv[++i]);
+            } else if (arg == "--exclude" && i + 1 < argc) {
+                config.excluded_group = argv[++i];
+            } else if (arg == "--output" && i + 1 < argc) {
+                config.prediction_output = argv[++i];
+            } else if (arg == "--model-output" && i + 1 < argc) {
+                config.model_output = argv[++i];
+            } else if (!arg.empty() && arg[0] == '-') {
+                throw std::runtime_error("Unknown argument: " + arg);
+            }
+        }
+
+        if (config.schema.empty()) {
+            config.schema = data_prep::get_default_railway_schema();
+        }
+        if (!config.target_column.empty()) {
+            config.schema.target_column = config.target_column;
+        }
+        if (config.train_csv.empty()) {
+            config.train_csv = resolve_dataset_file(config.data_dir, config.dataset_name, "ir_train.csv");
+        }
+        if (config.test_csv.empty()) {
+            config.test_csv = resolve_dataset_file(config.data_dir, config.dataset_name, "ir_test.csv");
+        }
+
+        if (config.mode != "trainval" && config.mode != "test" && config.mode != "predict") {
+            throw std::runtime_error("Unsupported mode '" + config.mode + "'. Allowed: trainval, test, predict.");
+        }
+        if (config.train_csv.empty()) {
+            throw std::runtime_error("No train CSV configured. Check config.json or pass --train.");
+        }
+        if (config.mode != "predict" && config.test_csv.empty()) {
+            throw std::runtime_error("No test CSV configured. Check config.json or pass --test.");
+        }
+
+        validate_required_path(config.train_csv, "Train CSV");
+        if (config.mode != "predict") {
+            validate_required_path(config.test_csv, "Test CSV");
+        }
+        validate_positive_int("epochs", config.epochs, 1);
+        validate_positive_int("batch_size", config.batch_size, 1);
+        validate_positive_int("hidden_width", config.hidden_width, 1);
+        validate_positive_int("hidden_layers", config.hidden_layers, 1);
+        validate_learning_rate(config.learning_rate);
+        validate_positive_size("max_samples", config.max_samples, 1);
+
         data_prep::FeatureSettings settings;
         if (!config.excluded_group.empty()) {
             if (config.excluded_group == "time") {
@@ -334,10 +951,13 @@ int main(int argc, char* argv[]) {
         if (config.batch_size < 1) {
             throw std::invalid_argument("batch_size must be >= 1");
         }
+        if (config.learning_rate <= 0.0 || config.learning_rate > 1.0) {
+            throw std::invalid_argument("learning rate must be in (0, 1].");
+        }
 
         if (config.mode == "test" || config.mode == "predict") {
-            auto train_prepared = data_prep::prepare_railway_data(config.train_csv, config.max_samples, 1337, settings, true, true);
-            auto test_prepared = data_prep::prepare_railway_data(config.test_csv, config.max_samples, 1337, settings, false, false);
+            auto train_prepared = data_prep::prepare_data(config.train_csv, config.schema, config.max_samples, 1337, settings, true, true);
+            auto test_prepared = data_prep::prepare_data(config.test_csv, config.schema, config.max_samples, 1337, settings, false, false);
 
             if (train_prepared.feature_names.size() != test_prepared.feature_names.size()) {
                 throw std::runtime_error("Train and test features do not match. Use the same feature pipeline on both files.");
@@ -444,10 +1064,21 @@ int main(int argc, char* argv[]) {
                       << 100.0 * correct / test_size << "%" << std::endl;
             std::cout << "Delayed precision: " << 100.0 * precision << "%" << std::endl;
             std::cout << "Delayed recall: " << 100.0 * recall << "%" << std::endl;
+
+            nn.export_model(config.model_output,
+                            train_prepared.feature_names,
+                            config.schema.target_column,
+                            config.train_csv,
+                            config.excluded_group,
+                            config.epochs,
+                            config.hidden_width,
+                            config.hidden_layers,
+                            config.learning_rate);
+            std::cout << "Model export: " << config.model_output << std::endl;
             return 0;
         }
 
-        auto prepared = data_prep::prepare_railway_data(config.train_csv, config.max_samples, 1337, settings, true, true);
+        auto prepared = data_prep::prepare_data(config.train_csv, config.schema, config.max_samples, 1337, settings, true, true);
         const auto& samples = prepared.samples;
         const size_t validation_start = prepared.validation_start;
 
@@ -527,9 +1158,21 @@ int main(int argc, char* argv[]) {
               << 100.0 * correct / validation_size << "%" << std::endl;
         std::cout << "Delayed precision: " << 100.0 * precision << "%" << std::endl;
         std::cout << "Delayed recall: " << 100.0 * recall << "%" << std::endl;
+
+        nn.export_model(config.model_output,
+                        prepared.feature_names,
+                        config.schema.target_column,
+                        config.train_csv,
+                        config.excluded_group,
+                        config.epochs,
+                        config.hidden_width,
+                        config.hidden_layers,
+                        config.learning_rate);
+        std::cout << "Model export: " << config.model_output << std::endl;
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << std::endl;
+        std::cerr << "Check your config, file paths, and hyperparameters." << std::endl;
         return 1;
     }
 }

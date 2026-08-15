@@ -1,227 +1,234 @@
-# Indian Railways Delay Classifier
+# Generic Neural Network Trainer
 
-A compact C++ neural-network binary classifier for predicting train delay using the Indian Railways dataset.
+This project is a compact C++17 binary-classification training pipeline built around a schema-driven data-prep layer. It is designed to work with tabular CSV datasets in a reusable way, while keeping the default railway example as a working reference.
 
-## Project goal
+The project supports:
 
-- predict the binary outcome `is_delayed`
-- prepare data in a reproducible way
-- keep a clear validation split for model selection
-- run a hyperparameter sweep over epochs, learning rate, and hidden width
-- preserve portable project structure across machines and sessions
+- schema-based preprocessing for binary, cyclical, continuous, and categorical features
+- 80/20 train/validation splitting
+- configurable epochs, batch size, learning rate, and network width
+- model export to JSON for reproducibility
+- prediction export to CSV
+- a default dataset example under data/railways
 
 ---
 
-## Recommended Git repository layout
-
-This is the recommended working layout for portability and reproducibility:
+## Project structure
 
 ```text
 neural/
-├── README.md
-├── .gitignore
 ├── CMakeLists.txt
+├── README.md
+├── config.json
 ├── data_prep.cpp
 ├── data_prep.h
 ├── neural_net.cpp
 ├── omnibus_lrt.cpp
-├── railway_delay_neural_study.md
+├── data/
+│   └── railways/
+│       ├── ir_train.csv
+│       ├── ir_test.csv
+│       ├── ir_data_dictionary.csv
+│       └── ir_sample_submission.csv
 ├── build/
-│   ├── neural_net.exe
-│   └── omnibus_lrt.exe
-├── indian-railways-predict-train-delay/
-│   ├── ir_train.csv
-│   ├── ir_test.csv
-│   └── ...
+│   └── neural_net.exe
+├── model_export.json
+├── predictions.csv
+├── railway_delay_neural_study.md
 └── .git/
 ```
 
-### Notes
+Notes:
 
-- `build/` contains generated binaries only
-- the raw dataset stays in the project root under `indian-railways-predict-train-delay/`
-- source files are kept under version control
-- absolute Windows paths such as `C:\self\neural\...` should not be hardcoded in code or scripts
-
----
-
-## Git setup
-
-Initialize the repo and commit the project in a standard way:
-
-```powershell
-git init
-
-git checkout -b main
-git add .
-git commit -m "Initial project setup"
-```
-
-To connect it to a remote repository:
-
-```powershell
-git remote add origin <your-repo-url>
-git push -u origin main
-```
-
-This ensures the source, parameters, and data-prep logic stay available across machines and sessions.
+- source code and config live in the repo root
+- data files are kept under data/<dataset_name>/
+- generated binaries go into build/
+- training output and model export are generated as artifacts
 
 ---
 
 ## Prerequisites
 
 - Windows 10/11
-- CMake 3.14+
-- a modern C++17 compiler (MSVC or MinGW/CLang)
+- CMake 3.14 or newer
+- C++17 compiler (MSVC recommended on Windows)
 - Git
 - PowerShell or Command Prompt
 
 ---
 
-## Build instructions
+## Build
 
 From the project root:
 
 ```powershell
 cmake -S . -B build
-cmake --build build
+cmake --build build --config Release
 ```
 
-This will generate the executables in `build/`:
+This produces the executable:
 
-- `build\neural_net.exe`
-- `build\omnibus_lrt.exe`
+```text
+build\neural_net.exe
+```
 
 ---
 
-## Run the classifier
+## Run the project
 
-Use the encoded dataset and pass the arguments in this order:
+Use the default config file:
 
 ```powershell
-.\build\neural_net.exe .\indian-railways-predict-train-delay\ir_train.csv 500 50 0.05 16
+.\build\neural_net.exe --config config.json
 ```
 
-Arguments:
-
-1. data path
-2. validation rows or sample count
-3. epochs
-4. learning rate
-5. hidden width
-
-Example sweep:
+You can also override values directly from the command line:
 
 ```powershell
-$epochs = @(50, 100, 200, 400, 800, 1000)
-$lrs = @(0.1, 0.05, 0.01, 0.005, 0.001)
-$hidden = @(16, 32, 64, 128)
+.\build\neural_net.exe --mode trainval --train data/railways/ir_train.csv --test data/railways/ir_test.csv --epochs 30 --batch-size 32 --lr 0.05 --hidden-width 16 --hidden-layers 1
+```
 
-foreach ($h in $hidden) {
-    foreach ($lr in $lrs) {
-        foreach ($epoch in $epochs) {
-            .\build\neural_net.exe .\indian-railways-predict-train-delay\ir_train.csv 500 $epoch $lr $h
-        }
-    }
+Available modes:
+
+- trainval
+- test
+- predict
+
+---
+
+## Configuration
+
+The project reads runtime settings from config.json. This is the main configuration file for training and evaluation.
+
+Example:
+
+```json
+{
+  "mode": "trainval",
+  "data_dir": "data",
+  "dataset_name": "railways",
+  "train_csv": "data/railways/ir_train.csv",
+  "test_csv": "data/railways/ir_test.csv",
+  "target_column": "is_delayed",
+  "binary_columns": ["is_weekend", "is_peak_hour"],
+  "cyclical_columns": ["month", "day_of_week", "departure_hour"],
+  "cyclical_periods": [12.0, 7.0, 24.0],
+  "continuous_columns": ["distance_km", "psr_count"],
+  "categorical_columns": ["train_type", "season"],
+  "ignore_columns": ["journey_id", "train_number"],
+  "epochs": 30,
+  "batch_size": 32,
+  "lr": 0.05,
+  "hidden_width": 16,
+  "hidden_layers": 1,
+  "prediction_output": "predictions.csv"
 }
 ```
 
+The schema is the key abstraction:
+
+- binary columns are treated as 0/1 values
+- cyclical columns are encoded with sine and cosine pairs
+- continuous columns are scaled to a common range
+- categorical columns are one-hot encoded
+- ignored columns are skipped completely
+
 ---
 
-## Data files
+## Dataset contract
 
-Expected files in the dataset directory:
+To use another dataset, define a schema that matches your CSV file.
+
+The rules are:
+
+1. each column must be assigned to one logical group
+2. the target column must be known
+3. the same feature names and order must be used for training and testing
+4. the CSV must have a consistent header row
+
+A typical dataset folder should look like this:
 
 ```text
-indian-railways-predict-train-delay/
-├── ir_train.csv
-├── ir_test.csv
-├── ...
+data/
+└── my_dataset/
+    ├── train.csv
+    ├── test.csv
+    └── optional_metadata.csv
 ```
 
-The model uses:
+Then set the paths and schema in config.json.
 
-- `ir_train.csv` for training and validation
-- `ir_test.csv` reserved for final evaluation when needed
+---
+
+## Output files
+
+After training, the project creates:
+
+- model_export.json: trained weights, biases, topology, feature names, and metadata
+- predictions.csv: prediction output for unlabeled data in predict mode
+
+This makes the model explainable and portable.
 
 ---
 
 ## Validation strategy
 
-The project uses an internal split:
+The default project uses:
 
-- 80% training
-- 20% validation
+- 80% for training
+- 20% for validation
 
-This is used to select hyperparameters without mixing validation results into the training process.
-
----
-
-## Cross-machine reproducibility rules
-
-To keep the project portable:
-
-1. keep code in Git
-2. do not hardcode absolute Windows paths in source files
-3. store the dataset in the repo or a reproducible shared location
-4. use relative paths in all run commands
-5. keep build output in `build/`
-6. record the exact command used for every experiment
+This keeps the evaluation honest and prevents the model from being scored on its own training rows.
 
 ---
 
-## Current status
-
-The study includes:
-
-- binary classification on `is_delayed`
-- preprocessing with feature encoding and scaling
-- validation-based model selection
-- grouped LRT work for model comparison
-- hyperparameter sweep for epochs, learning rate, and hidden width
-
-The best observed configuration in the recorded study was:
-
-- epochs: 50
-- learning rate: 0.05
-- hidden width: 16
-- validation accuracy: 85.00%
-
----
-
-## Useful commands
+## Typical workflow
 
 ```powershell
-# configure
+# 1. configure the dataset and hyperparameters
+# edit config.json
+
+# 2. build the project
 cmake -S . -B build
+cmake --build build --config Release
 
-# build
-cmake --build build
+# 3. run the training pipeline
+.\build\neural_net.exe --config config.json
 
-# run single model
-.\build\neural_net.exe .\indian-railways-predict-train-delay\ir_train.csv 500 50 0.05 16
-
-# run grouped LRT
-.\build\omnibus_lrt.exe .\indian-railways-predict-train-delay\ir_train.csv 500
+# 4. inspect the results
+Get-Content model_export.json
 ```
 
 ---
 
-## Notes for future work
+## Git workflow
 
-- keep all experiments in a reproducible script or log file
-- prefer relative dataset paths
-- record results with exact hyperparameters
-- use a consistent repo layout to avoid local machine drift
+If you are starting from this repo, use:
+
+```powershell
+git checkout -b main
+git add README.md data_prep.h data_prep.cpp neural_net.cpp config.json
+git commit -m "Add generic schema-based neural network project"
+git push -u origin main
+```
+
+If you already have a remote configured, the push command is simply:
+
+```powershell
+git push -u origin main
+```
+
+---
+
+## Notes
+
+- keep all paths relative so the project is portable
+- do not hardcode absolute Windows paths into source files
+- use config.json to preserve exact experiment settings
+- keep the schema and target column explicit when working with new datasets
 
 ---
 
 ## Summary
 
-This project is designed to be simple, portable, and repeatable across machines:
-
-- source is version-controlled in Git
-- data is kept in the project tree
-- build artifacts are separated into `build/`
-- commands are documented and repeatable
-- training and validation are controlled via explicit settings
+This repo is meant to be a clean, reusable template for tabular binary classification with a neural network in C++. The architecture is intentionally generic: data prep, training, and export are separated so the same project can be reused across different datasets with very little change.

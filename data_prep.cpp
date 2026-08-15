@@ -13,12 +13,15 @@
 namespace data_prep {
 
 // -----------------------------------------------------------------------------
-// A field map is a metadata table that tells us what each raw CSV column means.
-// In C++, a function like this returns a list of records. Each record stores:
-//   - field name
-//   - the preprocessing group it belongs to
-//   - whether it is a feature, target, leakage field, or an unused identifier
-// This acts like a dictionary for the model pipeline.
+// Field map for the railway example dataset.
+//
+// This acts like a dictionary for the project. Each row says:
+//   - which CSV column it refers to
+//   - what logical category that column belongs to
+//   - whether the field is a feature, target, leakage signal, or an identifier to ignore
+//
+// This is the human-readable metadata behind the schema-driven pipeline.
+// -----------------------------------------------------------------------------
 std::vector<FieldAssignment> get_railway_field_map() {
     return {
         {"journey_id", "identifier", "unused_in_v1"},
@@ -69,7 +72,59 @@ std::vector<FieldAssignment> get_railway_field_map() {
     };
 }
 
+// -----------------------------------------------------------------------------
+// Default railway schema.
+//
+// This is the project’s example schema. It tells the generic pipeline how to
+// interpret the railway CSV file without hardcoding logic in the training phase.
+// You can copy this pattern to build a schema for another dataset.
+// -----------------------------------------------------------------------------
+DatasetSchema get_default_railway_schema() {
+    DatasetSchema schema;
+    schema.target_column = "is_delayed";
+    schema.binary_columns = {
+        "is_weekend", "is_night_departure", "is_peak_hour",
+        "is_festival_season", "track_doubled", "is_hdn_route",
+        "is_electrified", "is_circular_route", "is_monsoon_season",
+        "is_fog_risk", "has_lhb_coaches", "is_rake_shared",
+        "is_overloaded", "late_incoming_rake", "is_special_train"
+    };
+    schema.cyclical_columns = {"month", "day_of_week", "departure_hour"};
+    schema.cyclical_periods = {12.0, 7.0, 24.0};
+    schema.continuous_columns = {
+        "distance_km", "num_scheduled_stops", "scheduled_travel_hours",
+        "psr_count", "fog_risk_score", "zone_fog_index",
+        "zone_congestion_index", "season_severity_score", "loco_age_years",
+        "coach_age_years", "maintenance_score", "seat_utilisation_pct",
+        "route_historical_ontime_pct"
+    };
+    schema.categorical_columns = {
+        "train_type", "season", "zone_abbr", "source_station_category",
+        "destination_station_category", "traction_type"
+    };
+    schema.ignore_columns = {"journey_id", "train_number", "departure_date", "year", "zone"};
+    return schema;
+}
+
 namespace {
+
+// -----------------------------------------------------------------------------
+// normalize_periods
+//
+// Some cyclical features need a period such as 12 for months or 24 for hours.
+// If a dataset does not provide a period for a cyclical field, we default to 1.0
+// so the code does not divide by zero and the model remains numerically stable.
+// -----------------------------------------------------------------------------
+std::vector<double> normalize_periods(const DatasetSchema& schema, size_t count) {
+    std::vector<double> periods = schema.cyclical_periods;
+    periods.resize(count, 1.0);
+    for (double& period : periods) {
+        if (period <= 0.0) {
+            period = 1.0;
+        }
+    }
+    return periods;
+}
 
 // -----------------------------------------------------------------------------
 // A vector is a dynamic array in C++. Here it stores feature names in a single
@@ -80,32 +135,6 @@ namespace {
 // cyclical_names: time-like values that wrap around (month, weekday, hour)
 // continuous_names: numeric signals with a scale, such as distance or score
 // categorical_names: text labels that are converted to one-hot indicators
-const std::vector<std::string> binary_names = {
-    "is_weekend", "is_night_departure", "is_peak_hour",
-    "is_festival_season", "track_doubled", "is_hdn_route",
-    "is_electrified", "is_circular_route", "is_monsoon_season",
-    "is_fog_risk", "has_lhb_coaches", "is_rake_shared",
-    "is_overloaded", "late_incoming_rake", "is_special_train"
-};
-
-const std::vector<std::string> cyclical_names = {
-    "month", "day_of_week", "departure_hour"
-};
-
-const std::array<double, 3> cyclical_periods = {12.0, 7.0, 24.0};
-
-const std::vector<std::string> continuous_names = {
-    "distance_km", "num_scheduled_stops", "scheduled_travel_hours",
-    "psr_count", "fog_risk_score", "zone_fog_index",
-    "zone_congestion_index", "season_severity_score", "loco_age_years",
-    "coach_age_years", "maintenance_score", "seat_utilisation_pct",
-    "route_historical_ontime_pct"
-};
-
-const std::vector<std::string> categorical_names = {
-    "train_type", "season", "zone_abbr", "source_station_category",
-    "destination_station_category", "traction_type"
-};
 
 // A struct groups several related values into one record. This represents one
 // row from the CSV after we have parsed it into typed fields.
@@ -126,18 +155,11 @@ struct RawSample {
 // -----------------------------------------------------------------------------
 // CSV parsing helper
 // -----------------------------------------------------------------------------
-// Real-world CSV files can contain quoted values such as "A, B". This helper
-// reads a single line and splits it on commas while respecting quote escaping.
-// It turns one text row into a vector of values so the rest of the pipeline can
-// index columns by name.
+// Real CSV files often contain quoted values such as "A, B". We cannot simply
+// split on every comma because a comma inside a quoted string is part of the value.
+// This function walks the characters one-by-one and keeps track of whether we are
+// inside quotes so the row is split safely.
 // -----------------------------------------------------------------------------
-// parse_csv_row converts one CSV text line into a list of string columns.
-//
-// - std::vector<std::string> means: a dynamic list of strings
-// - std::string field is the current cell being assembled
-// - bool in_quotes tracks whether we are inside a quoted text field
-// - if a comma appears outside quotes, it ends the current cell
-// This lets us parse values like "A, B" without splitting the field incorrectly.
 std::vector<std::string> parse_csv_row(const std::string& line) {
     std::vector<std::string> fields;
     std::string field;
@@ -164,30 +186,11 @@ std::vector<std::string> parse_csv_row(const std::string& line) {
 }
 
 // -----------------------------------------------------------------------------
-// Optional list parser
-// -----------------------------------------------------------------------------
-// This is used when a configuration file stores a comma-separated list of feature
-// names or exclusions. The entries are trimmed and ignored if empty.
-std::vector<std::string> split_csv_list(const std::string& csv) {
-    std::vector<std::string> values;
-    std::string value;
-    std::stringstream stream(csv);
-    while (std::getline(stream, value, ',')) {
-        value.erase(0, value.find_first_not_of(" \t\r\n"));
-        value.erase(value.find_last_not_of(" \t\r\n") + 1);
-        if (!value.empty()) {
-            values.push_back(value);
-        }
-    }
-    return values;
-}
-
-// -----------------------------------------------------------------------------
 // Feature gate
 // -----------------------------------------------------------------------------
-// We allow the project to include or exclude feature groups in a controlled way.
-// This is how a user can keep all features, remove one group, or narrow the model
-// to a specific subset before training begins.
+// Before training, we may want to include or exclude specific columns.
+// This function implements that filter: it first checks optional include-only
+// restrictions, then removes any name found in the exclusion list.
 bool is_allowed_feature_name(const std::string& feature_name,
                             const data_prep::FeatureSettings& settings) {
     if (!settings.include_only.empty()) {
@@ -217,16 +220,12 @@ std::vector<std::string> filter_feature_names(const std::vector<std::string>& na
     return filtered;
 }
 
-// We map logical column names to physical indexes in the CSV. This is important
-// because we want code like "is_delayed" instead of "column 27".
 // -----------------------------------------------------------------------------
-// column_index maps a logical column name to its numeric position in the CSV.
-//
-// - std::vector<std::string>& headers is the header row
-// - std::string name is the column we are looking for
-// - std::find returns the position of the name in the vector
-// - std::distance computes its index from the start of the vector
-// This is how the code can refer to "is_delayed" instead of hard-coding column 44.
+// Column indexing
+// -----------------------------------------------------------------------------
+// Once we read the CSV header, we map each logical column name to its position in
+// the row. This lets us work with names like "is_delayed" instead of a brittle
+// numeric offset such as column 44.
 size_t column_index(const std::vector<std::string>& headers,
                     const std::string& name) {
     const auto position = std::find(headers.begin(), headers.end(), name);
@@ -249,21 +248,13 @@ std::vector<size_t> column_indices(const std::vector<std::string>& headers,
 // -----------------------------------------------------------------------------
 // Main CSV loader
 // -----------------------------------------------------------------------------
-// This function reads the raw CSV, finds the right feature columns, converts the
-// data into typed numeric values, and packages each row as a RawSample. It also
-// optionally insists that the target column exists, which is useful for training
-// versus prediction-only runs.
-// -----------------------------------------------------------------------------
-// load_raw_samples reads the CSV, selects the active feature columns, and turns
-// each row into a structured RawSample.
-//
-// - std::ifstream file opens the CSV file for reading
-// - if (!file) means: if the file could not be opened, throw an error
-// - while (...) reads rows until we hit max_samples
-// - std::stod converts text like "1.2" into a double value
-// - try/catch guards against malformed rows or missing numeric values
+// This function reads the file row-by-row, picks out the configured feature columns,
+// and transforms each row into a structured RawSample object. That RawSample is
+// easier for the rest of the pipeline to work with because the columns are already
+// grouped by type: binary, cyclical, continuous, and categorical.
 std::vector<RawSample> load_raw_samples(const std::string& csv_path,
                                         size_t max_samples,
+                                        const DatasetSchema& schema,
                                         const FeatureSettings& settings,
                                         bool require_target) {
     std::ifstream file(csv_path);
@@ -277,18 +268,18 @@ std::vector<RawSample> load_raw_samples(const std::string& csv_path,
     }
 
     const auto headers = parse_csv_row(line);
-    const auto binary_names_to_read = settings.use_binary ? filter_feature_names(binary_names, settings) : std::vector<std::string>{};
-    const auto cyclical_names_to_read = settings.use_cyclical ? filter_feature_names(cyclical_names, settings) : std::vector<std::string>{};
-    const auto continuous_names_to_read = settings.use_continuous ? filter_feature_names(continuous_names, settings) : std::vector<std::string>{};
-    const auto categorical_names_to_read = settings.use_categorical ? filter_feature_names(categorical_names, settings) : std::vector<std::string>{};
+    const auto binary_names_to_read = settings.use_binary ? filter_feature_names(schema.binary_columns, settings) : std::vector<std::string>{};
+    const auto cyclical_names_to_read = settings.use_cyclical ? filter_feature_names(schema.cyclical_columns, settings) : std::vector<std::string>{};
+    const auto continuous_names_to_read = settings.use_continuous ? filter_feature_names(schema.continuous_columns, settings) : std::vector<std::string>{};
+    const auto categorical_names_to_read = settings.use_categorical ? filter_feature_names(schema.categorical_columns, settings) : std::vector<std::string>{};
 
     const auto binary_indices = column_indices(headers, binary_names_to_read);
     const auto cyclical_indices = column_indices(headers, cyclical_names_to_read);
     const auto continuous_indices = column_indices(headers, continuous_names_to_read);
     const auto categorical_indices = column_indices(headers, categorical_names_to_read);
-    const bool has_target = std::find(headers.begin(), headers.end(), "is_delayed") != headers.end();
+    const bool has_target = std::find(headers.begin(), headers.end(), schema.target_column) != headers.end();
     const size_t target_index = (require_target || has_target)
-        ? column_index(headers, "is_delayed")
+        ? column_index(headers, schema.target_column)
         : 0;
 
     std::vector<RawSample> samples;
@@ -329,68 +320,53 @@ std::vector<RawSample> load_raw_samples(const std::string& csv_path,
 } // namespace
 
 // -----------------------------------------------------------------------------
-// Tutorial flow for data preparation
+// Generic data preparation flow
 // -----------------------------------------------------------------------------
-// 1. Load raw rows from CSV and read only the configured feature groups.
+// 1. Load raw rows from CSV and read only the fields declared in the schema.
 // 2. Shuffle the rows to break ordering bias.
-// 3. Reserve 80% for training and 20% for validation.
-// 4. Compute per-feature normalisation ranges from the training portion.
-// 5. Convert cyclical timestamps into sine/cosine pairs.
-// 6. One-hot encode category names into numeric indicators.
+// 3. Reserve 80% for training and 20% for validation when enabled.
+// 4. Compute per-feature normalization ranges from the training portion.
+// 5. Convert cyclical values into sine/cosine pairs.
+// 6. One-hot encode categorical values into numeric indicators.
 // 7. Return a prepared dataset ready for neural-network training.
 // -----------------------------------------------------------------------------
-// prepare_railway_data is the main pipeline builder.
-//
-// Step 1: read raw samples
-// Step 2: shuffle rows
-// Step 3: split 80% train / 20% validation
-// Step 4: compute feature ranges for normalization
-// Step 5: convert cyclical values into sin/cos pairs
-// Step 6: one-hot encode category values
-// Step 7: return a flat vector of numeric features for the neural net
+// prepare_data is the generic pipeline builder used by any dataset folder or CSV.
+// A schema describes which columns are binary, cyclical, continuous, categorical,
+// or ignored, and the same logic can be reused across many datasets.
 //
 // The function returns PreparedData, which contains:
 //   - samples: final numeric rows ready for training
 //   - feature_names: names matching each column in the final feature vector
 //   - validation_start: the index where validation rows begin
-PreparedData prepare_railway_data(const std::string& csv_path,
-                                  size_t max_samples,
-                                  unsigned int random_seed,
-                                  const FeatureSettings& settings,
-                                  bool use_validation_split,
-                                  bool require_target) {
-    auto raw_samples = load_raw_samples(csv_path, max_samples, settings, require_target);
-    // Shuffle before splitting so the validation set is not simply the last rows.
+PreparedData prepare_data(const std::string& csv_path,
+                          const DatasetSchema& schema,
+                          size_t max_samples,
+                          unsigned int random_seed,
+                          const FeatureSettings& settings,
+                          bool use_validation_split,
+                          bool require_target) {
+    const auto periods = normalize_periods(schema, schema.cyclical_columns.size());
+    auto raw_samples = load_raw_samples(csv_path, max_samples, schema, settings, require_target);
     std::mt19937 random_engine(random_seed);
     std::shuffle(raw_samples.begin(), raw_samples.end(), random_engine);
 
-    // In this project we use an 80/20 split: first 80% train, last 20% validate.
-    // This keeps the validation score honest and avoids evaluating on the same
-    // rows used to train the model.
     const size_t validation_start = use_validation_split
         ? raw_samples.size() * 8 / 10
         : raw_samples.size();
 
-    // After filtering, we know which feature groups are active for this run.
-    const auto selected_binary_names = settings.use_binary ? filter_feature_names(binary_names, settings) : std::vector<std::string>{};
-    const auto selected_cyclical_names = settings.use_cyclical ? filter_feature_names(cyclical_names, settings) : std::vector<std::string>{};
-    const auto selected_continuous_names = settings.use_continuous ? filter_feature_names(continuous_names, settings) : std::vector<std::string>{};
-    const auto selected_categorical_names = settings.use_categorical ? filter_feature_names(categorical_names, settings) : std::vector<std::string>{};
+    const auto selected_binary_names = settings.use_binary ? filter_feature_names(schema.binary_columns, settings) : std::vector<std::string>{};
+    const auto selected_cyclical_names = settings.use_cyclical ? filter_feature_names(schema.cyclical_columns, settings) : std::vector<std::string>{};
+    const auto selected_continuous_names = settings.use_continuous ? filter_feature_names(schema.continuous_columns, settings) : std::vector<std::string>{};
+    const auto selected_categorical_names = settings.use_categorical ? filter_feature_names(schema.categorical_columns, settings) : std::vector<std::string>{};
 
-    // Continuous variables are scaled to [0, 1]. We compute min and max from the
-    // training portion only, then apply the same transform to validation data.
-    std::vector<double> minimums(
-        selected_continuous_names.size(), std::numeric_limits<double>::max());
-    std::vector<double> maximums(
-        selected_continuous_names.size(), std::numeric_limits<double>::lowest());
+    std::vector<double> minimums(selected_continuous_names.size(), std::numeric_limits<double>::max());
+    std::vector<double> maximums(selected_continuous_names.size(), std::numeric_limits<double>::lowest());
     std::vector<std::set<std::string>> category_sets(selected_categorical_names.size());
 
     for (size_t row = 0; row < validation_start; ++row) {
         for (size_t column = 0; column < selected_continuous_names.size(); ++column) {
-            minimums[column] = std::min(
-                minimums[column], raw_samples[row].continuous[column]);
-            maximums[column] = std::max(
-                maximums[column], raw_samples[row].continuous[column]);
+            minimums[column] = std::min(minimums[column], raw_samples[row].continuous[column]);
+            maximums[column] = std::max(maximums[column], raw_samples[row].continuous[column]);
         }
         for (size_t column = 0; column < selected_categorical_names.size(); ++column) {
             category_sets[column].insert(raw_samples[row].categorical[column]);
@@ -402,18 +378,14 @@ PreparedData prepare_railway_data(const std::string& csv_path,
         categories.emplace_back(category_set.begin(), category_set.end());
     }
 
-    // The model needs a flat feature vector. We build each feature name in the same
-    // order used during conversion so the input dimensions remain consistent.
     PreparedData prepared;
     prepared.validation_start = validation_start;
-    prepared.feature_names.insert(
-        prepared.feature_names.end(), selected_binary_names.begin(), selected_binary_names.end());
-    for (const auto& name : selected_cyclical_names) {
-        prepared.feature_names.push_back(name + "_sin");
-        prepared.feature_names.push_back(name + "_cos");
+    prepared.feature_names.insert(prepared.feature_names.end(), selected_binary_names.begin(), selected_binary_names.end());
+    for (size_t column = 0; column < selected_cyclical_names.size(); ++column) {
+        prepared.feature_names.push_back(selected_cyclical_names[column] + "_sin");
+        prepared.feature_names.push_back(selected_cyclical_names[column] + "_cos");
     }
-    prepared.feature_names.insert(
-        prepared.feature_names.end(), selected_continuous_names.begin(), selected_continuous_names.end());
+    prepared.feature_names.insert(prepared.feature_names.end(), selected_continuous_names.begin(), selected_continuous_names.end());
     for (size_t column = 0; column < selected_categorical_names.size(); ++column) {
         for (const auto& category : categories[column]) {
             const std::string full_name = selected_categorical_names[column] + "=" + category;
@@ -428,22 +400,16 @@ PreparedData prepare_railway_data(const std::string& csv_path,
     for (const auto& raw : raw_samples) {
         Sample sample;
 
-        // Binary flags are already numeric and keep their 0/1 meaning.
         for (size_t column = 0; column < selected_binary_names.size(); ++column) {
             sample.features.push_back(raw.binary[column]);
         }
 
-        // Cyclical values such as month, day-of-week, and departure hour are mapped
-        // to sine and cosine coordinates so the network can understand their circular
-        // nature without a discontinuity at the boundary.
         for (size_t column = 0; column < selected_cyclical_names.size(); ++column) {
-            const double angle = 2.0 * pi * raw.cyclical[column] / cyclical_periods[column];
+            const double angle = 2.0 * pi * raw.cyclical[column] / periods[column];
             sample.features.push_back(std::sin(angle));
             sample.features.push_back(std::cos(angle));
         }
 
-        // Continuous features are normalised to a [0, 1] range. This helps the
-        // network train more stably when features have very different scales.
         for (size_t column = 0; column < selected_continuous_names.size(); ++column) {
             const double range = maximums[column] - minimums[column];
             sample.features.push_back(range == 0.0
@@ -451,9 +417,6 @@ PreparedData prepare_railway_data(const std::string& csv_path,
                 : (raw.continuous[column] - minimums[column]) / range);
         }
 
-        // Categorical values are expanded one-hot-style: one indicator per category.
-        // Only the categories present in the training split are kept, which stabilises
-        // the feature space and keeps the network input dimension consistent.
         for (size_t column = 0; column < selected_categorical_names.size(); ++column) {
             for (const auto& category : categories[column]) {
                 const std::string full_name = selected_categorical_names[column] + "=" + category;
@@ -466,6 +429,15 @@ PreparedData prepare_railway_data(const std::string& csv_path,
         prepared.samples.push_back(std::move(sample));
     }
     return prepared;
+}
+
+PreparedData prepare_railway_data(const std::string& csv_path,
+                                  size_t max_samples,
+                                  unsigned int random_seed,
+                                  const FeatureSettings& settings,
+                                  bool use_validation_split,
+                                  bool require_target) {
+    return prepare_data(csv_path, get_default_railway_schema(), max_samples, random_seed, settings, use_validation_split, require_target);
 }
 
 } // namespace data_prep
