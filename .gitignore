@@ -7,6 +7,13 @@ build/
 *.ilk
 *.pdb
 
+# Local dataset files: keep the folder structure, but do not commit actual data
+# The project expects a dataset folder, not the raw CSV payloads.
+data/*
+!data/.gitkeep
+data/railways/*
+!data/railways/.gitkeep
+
 # Local editor output
 .vs/
 .vscode/
