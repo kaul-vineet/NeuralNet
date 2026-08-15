@@ -40,9 +40,9 @@ struct FeatureSettings {
 // DatasetSchema: the contract for a dataset.
 //
 // This is the key abstraction that removes hardcoded dataset assumptions.
-// Instead of baking railway names directly into the training code, we describe
-// the dataset with a schema: which columns are binary, which are cyclical,
-// which are continuous, which are categorical, and which column is the target.
+// Instead of baking any one dataset name directly into the training code, we
+// describe the dataset with a schema: which columns are binary, which are
+// cyclical, which are continuous, which are categorical, and which column is the target.
 // -----------------------------------------------------------------------------
 struct DatasetSchema {
     std::string target_column = "is_delayed";
@@ -101,25 +101,42 @@ PreparedData prepare_data(const std::string& csv_path,
                           bool require_target = true);
 
 // -----------------------------------------------------------------------------
-// Railway-specific compatibility wrapper.
+// Generic entry point for a dataset-specific schema.
 //
-// This keeps the historical railway example working while the project architecture
-// moves toward a truly generic schema-driven pipeline.
+// This is the preferred API for the project. It lets the same preprocessing
+// pipeline work across different CSV datasets by changing only the schema.
 // -----------------------------------------------------------------------------
-PreparedData prepare_railway_data(const std::string& csv_path,
-                                  size_t max_samples,
-                                  unsigned int random_seed = 1337,
-                                  const FeatureSettings& settings = FeatureSettings(),
-                                  bool use_validation_split = true,
-                                  bool require_target = true);
+PreparedData prepare_dataset_data(const std::string& csv_path,
+                                 size_t max_samples,
+                                 unsigned int random_seed = 1337,
+                                 const FeatureSettings& settings = FeatureSettings(),
+                                 bool use_validation_split = true,
+                                 bool require_target = true);
 
 // -----------------------------------------------------------------------------
-// Default railway schema and field map.
+// Compatibility wrappers for older project code.
 //
-// These are example metadata objects for the current dataset. They are meant to be
-// replaced or customized for any other CSV file you want to train on.
+// These wrappers keep historical example calls working while the project uses the
+// generic schema-driven API as the canonical interface.
 // -----------------------------------------------------------------------------
-DatasetSchema get_default_railway_schema();
-std::vector<FieldAssignment> get_railway_field_map();
+PreparedData prepare_legacy_data(const std::string& csv_path,
+                                size_t max_samples,
+                                unsigned int random_seed = 1337,
+                                const FeatureSettings& settings = FeatureSettings(),
+                                bool use_validation_split = true,
+                                bool require_target = true);
+
+// -----------------------------------------------------------------------------
+// Example schema and field map.
+//
+// These are sample metadata objects to show how a schema can be defined. They are
+// intentionally easy to replace with any new dataset configuration.
+// -----------------------------------------------------------------------------
+DatasetSchema get_default_example_schema();
+std::vector<FieldAssignment> get_example_field_map();
+
+// Backward-compatible names kept for existing code.
+DatasetSchema get_default_legacy_schema();
+std::vector<FieldAssignment> get_legacy_field_map();
 
 } // namespace data_prep

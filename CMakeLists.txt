@@ -13,9 +13,12 @@ else()
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
+# Include project headers from the include directory
+include_directories(include)
+
 # Define the neural network executable
-add_executable(neural_net neural_net.cpp data_prep.cpp)
-add_executable(omnibus_lrt omnibus_lrt.cpp data_prep.cpp)
+add_executable(neural_net src/neural_net.cpp src/data_prep.cpp)
+add_executable(omnibus_lrt src/omnibus_lrt.cpp src/data_prep.cpp)
 
 # Print configuration summary
 message(STATUS "Configured ${PROJECT_NAME} (C++17) on ${CMAKE_SYSTEM_NAME} (${CMAKE_SYSTEM_PROCESSOR})")

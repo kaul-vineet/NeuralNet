@@ -11,8 +11,13 @@ build/
 # The project expects a dataset folder, not the raw CSV payloads.
 data/*
 !data/.gitkeep
-data/railways/*
-!data/railways/.gitkeep
+!data/processed/
+data/processed/*
+!data/processed/.gitkeep
+
+# Local generated project records and run artifacts
+local/
+*.csv
 
 # Local editor output
 .vs/
@@ -28,3 +33,4 @@ Thumbs.db
 # Optional local config
 *.user
 *.suo
+config/config.json

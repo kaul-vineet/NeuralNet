@@ -11,6 +11,9 @@
 #include <fstream>
 #include <filesystem>
 #include <sstream>
+#include <algorithm>
+#include <chrono>
+#include <ctime>
 
 /**
  * ============================================================================
@@ -19,26 +22,107 @@
  */
 
 /**
- * @brief Sigmoid Activation Function: maps any real value into the range (0, 1).
- * Formula: sigma(x) = 1 / (1 + exp(-x))
- * 
- * @param x Input logit (pre-activation value z)
- * @return double Activated output in range (0, 1)
+ * Activation functions are configured per layer to make the network architecture
+ * explicit and reusable across different experiments.
+ *
+ * A single layer can use:
+ * - sigmoid: common for binary classification output
+ * - relu: common for hidden layers
+ * - tanh: smooth zero-centered alternative
+ * - leaky_relu: keeps small negative values alive during training
+ *
+ * The config value is interpreted as a layer-by-layer list. For example,
+ * ["relu", "relu", "sigmoid"] means:
+ *   - hidden layer 1 uses ReLU
+ *   - hidden layer 2 uses ReLU
+ *   - output layer uses sigmoid
  */
+enum class ActivationType {
+    Sigmoid,
+    ReLU,
+    Tanh,
+    LeakyReLU
+};
+
 double sigmoid(double x) {
     return 1.0 / (1.0 + std::exp(-x));
 }
 
-/**
- * @brief Derivative of the Sigmoid Activation Function.
- * Formula: d/dx sigma(x) = sigma(x) * (1 - sigma(x))
- * 
- * @param x Input value
- * @return double Gradient multiplier for backpropagation
- */
 double sigmoid_derivative(double x) {
     double s = sigmoid(x);
     return s * (1.0 - s);
+}
+
+double relu(double x) {
+    return x > 0.0 ? x : 0.0;
+}
+
+double relu_derivative(double x) {
+    return x > 0.0 ? 1.0 : 0.0;
+}
+
+double tanh_activation(double x) {
+    return std::tanh(x);
+}
+
+double tanh_derivative(double x) {
+    const double t = std::tanh(x);
+    return 1.0 - t * t;
+}
+
+double leaky_relu(double x) {
+    return x > 0.0 ? x : 0.1 * x;
+}
+
+double leaky_relu_derivative(double x) {
+    return x > 0.0 ? 1.0 : 0.1;
+}
+
+std::string activation_name(ActivationType type) {
+    switch (type) {
+        case ActivationType::Sigmoid: return "sigmoid";
+        case ActivationType::ReLU: return "relu";
+        case ActivationType::Tanh: return "tanh";
+        case ActivationType::LeakyReLU: return "leaky_relu";
+    }
+    return "sigmoid";
+}
+
+ActivationType parse_activation_type(const std::string& name) {
+    const std::string normalized = [&name]() {
+        std::string result = name;
+        std::transform(result.begin(), result.end(), result.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        return result;
+    }();
+
+    if (normalized == "sigmoid") return ActivationType::Sigmoid;
+    if (normalized == "relu") return ActivationType::ReLU;
+    if (normalized == "tanh") return ActivationType::Tanh;
+    if (normalized == "leaky_relu" || normalized == "leakyrelu") return ActivationType::LeakyReLU;
+
+    throw std::invalid_argument("Unsupported activation function '" + name + "'. Supported: sigmoid, relu, tanh, leaky_relu.");
+}
+
+double apply_activation(ActivationType type, double x) {
+    switch (type) {
+        case ActivationType::Sigmoid: return sigmoid(x);
+        case ActivationType::ReLU: return relu(x);
+        case ActivationType::Tanh: return tanh_activation(x);
+        case ActivationType::LeakyReLU: return leaky_relu(x);
+    }
+    return sigmoid(x);
+}
+
+double activation_derivative(ActivationType type, double x) {
+    switch (type) {
+        case ActivationType::Sigmoid: return sigmoid_derivative(x);
+        case ActivationType::ReLU: return relu_derivative(x);
+        case ActivationType::Tanh: return tanh_derivative(x);
+        case ActivationType::LeakyReLU: return leaky_relu_derivative(x);
+    }
+    return sigmoid_derivative(x);
 }
 
 /**
@@ -48,6 +132,8 @@ double sigmoid_derivative(double x) {
  */
 using Matrix = std::vector<std::vector<double>>; // 2D matrix (rows x columns)
 using Vector = std::vector<double>;              // 1D feature vector
+
+class NeuralNetwork;
 
 /**
  * ============================================================================
@@ -61,6 +147,7 @@ public:
     int output_dim;  // Number of neurons (outputs) in this layer
     Matrix weights;  // Weight matrix of dimension [output_dim x input_dim]
     Vector biases;   // Bias vector of dimension [output_dim]
+    ActivationType activation = ActivationType::Sigmoid; // Per-layer activation policy
 
     /**
      * @brief Constructs a Layer with Xavier/Glorot uniform weight initialization.
@@ -73,7 +160,8 @@ public:
      * @param in_dim Number of incoming connections per neuron
      * @param out_dim Number of neurons in this layer
      */
-    Layer(int in_dim, int out_dim) : input_dim(in_dim), output_dim(out_dim) {
+    Layer(int in_dim, int out_dim, ActivationType layer_activation = ActivationType::Sigmoid)
+        : input_dim(in_dim), output_dim(out_dim), activation(layer_activation) {
         weights.resize(output_dim, Vector(input_dim));
         biases.resize(output_dim, 0.0);
 
@@ -123,12 +211,49 @@ std::string resolve_dataset_file(const std::string& data_dir,
         return legacy;
     }
 
-    const std::string root_legacy = "indian-railways-predict-train-delay/" + file_name;
+    const std::string root_legacy = "legacy_reference/" + file_name;
     if (std::filesystem::exists(root_legacy)) {
         return root_legacy;
     }
 
     return primary;
+}
+
+std::string sanitize_run_name(const std::string& value) {
+    std::string sanitized;
+    sanitized.reserve(value.size());
+    for (char ch : value) {
+        const bool is_valid = std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.';
+        sanitized.push_back(is_valid ? ch : '_');
+    }
+    if (sanitized.empty()) {
+        return "run";
+    }
+    return sanitized;
+}
+
+std::string generate_run_folder_name(const std::string& project_name) {
+    const auto now = std::chrono::system_clock::now();
+    const auto time_t_value = std::chrono::system_clock::to_time_t(now);
+    std::tm local_time{};
+    localtime_s(&local_time, &time_t_value);
+
+    std::ostringstream stream;
+    stream << std::put_time(&local_time, "%Y%m%d_%H%M%S");
+    stream << "_" << sanitize_run_name(project_name.empty() ? "project" : project_name);
+    return stream.str();
+}
+
+std::string materialize_run_output_path(const std::string& output_path, const std::string& project_name) {
+    std::filesystem::path source_path(output_path);
+    std::string filename = source_path.filename().string();
+    if (filename.empty()) {
+        filename = "output.bin";
+    }
+
+    const std::filesystem::path run_root = std::filesystem::path(generate_run_folder_name(project_name));
+    std::filesystem::create_directories(run_root);
+    return (run_root / filename).string();
 }
 
 // -----------------------------------------------------------------------------
@@ -141,20 +266,22 @@ std::string resolve_dataset_file(const std::string& data_dir,
 struct TrainingConfig {
     std::string mode = "trainval";
     std::string data_dir = "data";
-    std::string dataset_name = "railways";
-    std::string train_csv = resolve_dataset_file("data", "railways", "ir_train.csv");
-    std::string test_csv = resolve_dataset_file("data", "railways", "ir_test.csv");
+    std::string dataset_name = "example_project";
+    std::string train_csv = resolve_dataset_file("data", "example_project", "ir_train.csv");
+    std::string test_csv = resolve_dataset_file("data", "example_project", "ir_test.csv");
     std::string target_column = "is_delayed";
     std::string excluded_group = "";
     std::string prediction_output = "predictions.csv";
-    std::string model_output = "model_export.json";
+    std::string report_output = "report.md";
     size_t max_samples = 10000;
     int epochs = 30;
     int batch_size = 32;
     double learning_rate = 0.5;
     int hidden_width = 16;
     int hidden_layers = 1;
-    data_prep::DatasetSchema schema = data_prep::get_default_railway_schema();
+    std::vector<std::string> activation_functions = {"sigmoid", "sigmoid"};
+    bool debug_batches = true;
+    data_prep::DatasetSchema schema = data_prep::get_default_example_schema();
 };
 
 std::string trim_json_value(const std::string& value) {
@@ -164,6 +291,52 @@ std::string trim_json_value(const std::string& value) {
     }
     while (!result.empty() && (result.back() == ' ' || result.back() == '\t' || result.back() == '\n' || result.back() == '\r')) {
         result.pop_back();
+    }
+    return result;
+}
+
+bool json_has_key(const std::string& json_text, const std::string& key) {
+    return json_text.find("\"" + key + "\"") != std::string::npos;
+}
+
+std::vector<std::string> default_activation_sequence(int hidden_layers) {
+    std::vector<std::string> sequence;
+    sequence.reserve(static_cast<size_t>(hidden_layers) + 1);
+    for (int i = 0; i < hidden_layers; ++i) {
+        sequence.push_back("sigmoid");
+    }
+    sequence.push_back("sigmoid");
+    return sequence;
+}
+
+std::vector<std::string> normalize_activation_sequence(int hidden_layers,
+                                                     const std::vector<std::string>& provided) {
+    if (provided.empty()) {
+        return default_activation_sequence(hidden_layers);
+    }
+
+    if (provided.size() == static_cast<size_t>(hidden_layers)) {
+        std::vector<std::string> completed = provided;
+        completed.push_back("sigmoid");
+        return completed;
+    }
+
+    if (provided.size() != static_cast<size_t>(hidden_layers + 1)) {
+        throw std::runtime_error("activation_functions must have length hidden_layers + 1. Received " +
+            std::to_string(provided.size()) + " for hidden_layers=" + std::to_string(hidden_layers) + ".");
+    }
+
+    for (const auto& entry : provided) {
+        parse_activation_type(entry);
+    }
+    return provided;
+}
+
+std::vector<ActivationType> convert_to_activation_types(const std::vector<std::string>& names) {
+    std::vector<ActivationType> result;
+    result.reserve(names.size());
+    for (const auto& name : names) {
+        result.push_back(parse_activation_type(name));
     }
     return result;
 }
@@ -194,6 +367,115 @@ void validate_learning_rate(double value) {
         throw std::runtime_error("learning rate must be in the range (0, 1], got " + std::to_string(value) + ".");
     }
 }
+
+std::string ascii_bar(double value, double max_value, int width = 20) {
+    if (max_value <= 0.0) {
+        return std::string(width, '=');
+    }
+    int filled = static_cast<int>((std::clamp(value / max_value, 0.0, 1.0)) * width);
+    std::string bar(width, ' ');
+    for (int i = 0; i < filled; ++i) {
+        bar[i] = '#';
+    }
+    return bar;
+}
+
+std::string format_vector_preview(const std::vector<double>& values, size_t max_items = 6) {
+    std::ostringstream out;
+    out << "[";
+    for (size_t i = 0; i < values.size() && i < max_items; ++i) {
+        if (i > 0) out << ", ";
+        out << std::fixed << std::setprecision(4) << values[i];
+    }
+    if (values.size() > max_items) {
+        out << ", ...";
+    }
+    out << "]";
+    return out.str();
+}
+
+std::string format_vector_preview_int(const std::vector<int>& values, size_t max_items = 6) {
+    std::ostringstream out;
+    out << "[";
+    for (size_t i = 0; i < values.size() && i < max_items; ++i) {
+        if (i > 0) out << ", ";
+        out << values[i];
+    }
+    if (values.size() > max_items) {
+        out << ", ...";
+    }
+    out << "]";
+    return out.str();
+}
+
+double compute_auc(const std::vector<double>& scores, const std::vector<int>& labels) {
+    if (scores.size() != labels.size() || scores.empty()) {
+        return 0.5;
+    }
+
+    std::vector<std::pair<double, int>> ranked;
+    ranked.reserve(scores.size());
+    for (size_t i = 0; i < scores.size(); ++i) {
+        ranked.emplace_back(scores[i], labels[i]);
+    }
+
+    std::sort(ranked.begin(), ranked.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.first < rhs.first;
+    });
+
+    int positives = 0;
+    int negatives = 0;
+    for (const auto& entry : labels) {
+        if (entry == 1) ++positives;
+        else ++negatives;
+    }
+
+    if (positives == 0 || negatives == 0) {
+        return 0.5;
+    }
+
+    double rank_sum = 0.0;
+    size_t index = 0;
+    while (index < ranked.size()) {
+        size_t end = index + 1;
+        while (end < ranked.size() && ranked[end].first == ranked[index].first) {
+            ++end;
+        }
+
+        const double average_rank = static_cast<double>(index + 1 + end) / 2.0;
+        for (size_t i = index; i < end; ++i) {
+            if (ranked[i].second == 1) {
+                rank_sum += average_rank;
+            }
+        }
+        index = end;
+    }
+
+    return (rank_sum - static_cast<double>(positives) * (positives + 1.0) / 2.0) /
+           (static_cast<double>(positives) * static_cast<double>(negatives));
+}
+
+void print_confusion_matrix(size_t tp, size_t tn, size_t fp, size_t fn) {
+    std::cout << "  +----------------------------+\n";
+    std::cout << "  |        Confusion Matrix    |\n";
+    std::cout << "  +----------------------------+\n";
+    std::cout << "  |            Pred 0   Pred 1 |\n";
+    std::cout << "  | Actual 0 | " << std::setw(6) << tn << " | " << std::setw(6) << fp << " |\n";
+    std::cout << "  | Actual 1 | " << std::setw(6) << fn << " | " << std::setw(6) << tp << " |\n";
+    std::cout << "  +----------------------------+\n";
+}
+
+double compute_accuracy_for_batch(const NeuralNetwork& nn, const std::vector<data_prep::Sample>& batch);
+double compute_auc_for_batch(const NeuralNetwork& nn, const std::vector<data_prep::Sample>& batch);
+double compute_auc_for_dataset(const NeuralNetwork& nn,
+                              const std::vector<data_prep::Sample>& samples,
+                              size_t start_index = 0);
+
+void print_batch_analysis(const NeuralNetwork& nn,
+                         const std::vector<data_prep::Sample>& batch,
+                         int epoch,
+                         size_t batch_index,
+                         bool enabled);
 
 std::string extract_json_value(const std::string& json_text, const std::string& key) {
     const std::string needle = "\"" + key + "\"";
@@ -349,10 +631,7 @@ void apply_json_config(const std::string& config_path, TrainingConfig& config) {
         throw std::runtime_error("Config file is empty: " + config_path);
     }
 
-    const std::string model_output_value = extract_json_value(json_text, "model_output");
-    if (!model_output_value.empty()) {
-        config.model_output = model_output_value;
-    }
+    config.schema = data_prep::DatasetSchema();
 
     const std::string mode_value = extract_json_value(json_text, "mode");
     if (!mode_value.empty()) {
@@ -375,29 +654,23 @@ void apply_json_config(const std::string& config_path, TrainingConfig& config) {
         config.schema.target_column = target_value;
     }
 
-    const auto binary_columns = extract_json_string_array(json_text, "binary_columns");
-    if (!binary_columns.empty()) {
-        config.schema.binary_columns = binary_columns;
+    if (json_has_key(json_text, "binary_columns")) {
+        config.schema.binary_columns = extract_json_string_array(json_text, "binary_columns");
     }
-    const auto cyclical_columns = extract_json_string_array(json_text, "cyclical_columns");
-    if (!cyclical_columns.empty()) {
-        config.schema.cyclical_columns = cyclical_columns;
+    if (json_has_key(json_text, "cyclical_columns")) {
+        config.schema.cyclical_columns = extract_json_string_array(json_text, "cyclical_columns");
     }
-    const auto continuous_columns = extract_json_string_array(json_text, "continuous_columns");
-    if (!continuous_columns.empty()) {
-        config.schema.continuous_columns = continuous_columns;
+    if (json_has_key(json_text, "continuous_columns")) {
+        config.schema.continuous_columns = extract_json_string_array(json_text, "continuous_columns");
     }
-    const auto categorical_columns = extract_json_string_array(json_text, "categorical_columns");
-    if (!categorical_columns.empty()) {
-        config.schema.categorical_columns = categorical_columns;
+    if (json_has_key(json_text, "categorical_columns")) {
+        config.schema.categorical_columns = extract_json_string_array(json_text, "categorical_columns");
     }
-    const auto ignore_columns = extract_json_string_array(json_text, "ignore_columns");
-    if (!ignore_columns.empty()) {
-        config.schema.ignore_columns = ignore_columns;
+    if (json_has_key(json_text, "ignore_columns")) {
+        config.schema.ignore_columns = extract_json_string_array(json_text, "ignore_columns");
     }
-    const auto cyclical_periods = extract_json_double_array(json_text, "cyclical_periods");
-    if (!cyclical_periods.empty()) {
-        config.schema.cyclical_periods = cyclical_periods;
+    if (json_has_key(json_text, "cyclical_periods")) {
+        config.schema.cyclical_periods = extract_json_double_array(json_text, "cyclical_periods");
     }
 
     const std::string train_value = extract_json_value(json_text, "train_csv");
@@ -440,6 +713,10 @@ void apply_json_config(const std::string& config_path, TrainingConfig& config) {
         config.hidden_layers = std::stoi(hidden_layers_value);
     }
 
+    if (json_has_key(json_text, "activation_functions")) {
+        config.activation_functions = extract_json_string_array(json_text, "activation_functions");
+    }
+
     const std::string excluded_value = extract_json_value(json_text, "excluded_group");
     if (!excluded_value.empty()) {
         config.excluded_group = excluded_value;
@@ -450,8 +727,13 @@ void apply_json_config(const std::string& config_path, TrainingConfig& config) {
         config.prediction_output = prediction_output_value;
     }
 
-    if (config.model_output.empty()) {
-        config.model_output = "model_export.json";
+    const std::string report_output_value = extract_json_value(json_text, "report_output");
+    if (!report_output_value.empty()) {
+        config.report_output = report_output_value;
+    }
+
+    if (config.report_output.empty()) {
+        config.report_output = "report.md";
     }
 
     if (config.train_csv.empty()) {
@@ -481,8 +763,12 @@ void apply_json_config(const std::string& config_path, TrainingConfig& config) {
     validate_positive_int("batch_size", config.batch_size, 1);
     validate_positive_int("hidden_width", config.hidden_width, 1);
     validate_positive_int("hidden_layers", config.hidden_layers, 1);
+    config.activation_functions = normalize_activation_sequence(config.hidden_layers, config.activation_functions);
     validate_learning_rate(config.learning_rate);
     validate_positive_size("max_samples", config.max_samples, 1);
+
+    config.prediction_output = materialize_run_output_path(config.prediction_output, config.dataset_name);
+    config.report_output = materialize_run_output_path(config.report_output, config.dataset_name);
 }
 
 // JSON-like config usage:
@@ -510,23 +796,44 @@ void apply_json_config(const std::string& config_path, TrainingConfig& config) {
 class NeuralNetwork {
 private:
     std::vector<Layer> layers; // Sequence of connected dense layers
+    std::vector<ActivationType> layer_activations;
 
 public:
+    size_t get_hidden_layer_count() const {
+        return layers.size();
+    }
+
+    std::vector<ActivationType> get_activation_sequence() const {
+        return layer_activations;
+    }
+
     /**
      * @brief Constructs a Multi-Layer Perceptron given a network topology.
      * 
      * @param topology Vector defining node counts per layer, e.g., {2, 4, 1}
      *                 means 2 inputs, 1 hidden layer with 4 nodes, 1 output node.
      */
-    NeuralNetwork(const std::vector<int>& topology) {
+    NeuralNetwork(const std::vector<int>& topology,
+                  const std::vector<ActivationType>& activations = {}) {
         if (topology.empty()) {
             throw std::invalid_argument("Network topology cannot be empty.");
         }
+
+        const std::vector<ActivationType> resolved = activations.empty()
+            ? std::vector<ActivationType>(topology.size() - 1, ActivationType::Sigmoid)
+            : activations;
+
+        if (resolved.size() != topology.size() - 1) {
+            throw std::invalid_argument("activation_functions length must equal topology size - 1. Expected " +
+                std::to_string(topology.size() - 1) + ", got " + std::to_string(resolved.size()) + ".");
+        }
+
+        layer_activations = resolved;
         for (size_t i = 0; i < topology.size() - 1; ++i) {
             if (topology[i] <= 0 || topology[i + 1] <= 0) {
                 throw std::invalid_argument("All topology dimensions must be positive. Received invalid network shape.");
             }
-            layers.emplace_back(topology[i], topology[i + 1]);
+            layers.emplace_back(topology[i], topology[i + 1], resolved[i]);
         }
     }
 
@@ -548,7 +855,12 @@ public:
     // This is the prediction path: the input vector flows through the network and
     // eventually produces a probability-like output in the final layer.
     // -------------------------------------------------------------------------
-    std::vector<Vector> forward(const Vector& input) const {
+    struct ForwardResult {
+        std::vector<Vector> activations;
+        std::vector<Vector> logits;
+    };
+
+    ForwardResult forward_with_logits(const Vector& input) const {
         if (layers.empty()) {
             throw std::runtime_error("Cannot forward-propagate: network has no layers.");
         }
@@ -557,30 +869,37 @@ public:
                 " features, got " + std::to_string(input.size()) + ".");
         }
 
-        std::vector<Vector> activations;
-        activations.push_back(input); // Layer 0 activation is the raw input
+        ForwardResult result;
+        result.activations.push_back(input);
+        result.logits.push_back(input);
 
         Vector current = input;
-        for (const auto& layer : layers) {
+        for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
+            const auto& layer = layers[layer_index];
             if (static_cast<int>(current.size()) != layer.input_dim) {
                 throw std::runtime_error("Layer input mismatch: expected " + std::to_string(layer.input_dim) +
                     " values, got " + std::to_string(current.size()) + ".");
             }
             Vector next(layer.output_dim, 0.0);
+            Vector z_values(layer.output_dim, 0.0);
             for (int i = 0; i < layer.output_dim; ++i) {
-                // Compute linear combination z = b_i + sum(W_ij * x_j)
                 double z = layer.biases[i];
                 for (int j = 0; j < layer.input_dim; ++j) {
                     z += layer.weights[i][j] * current[j];
                 }
-                // Apply non-linear activation function
-                next[i] = sigmoid(z);
+                z_values[i] = z;
+                next[i] = apply_activation(layer.activation, z);
             }
-            activations.push_back(next);
-            current = next; // Feed forward to the next layer
+            result.activations.push_back(next);
+            result.logits.push_back(z_values);
+            current = next;
         }
 
-        return activations;
+        return result;
+    }
+
+    std::vector<Vector> forward(const Vector& input) const {
+        return forward_with_logits(input).activations;
     }
 
     /**
@@ -646,7 +965,8 @@ public:
                       int epochs,
                       int hidden_width,
                       int hidden_layers,
-                      double learning_rate) const {
+                      double learning_rate,
+                      const std::vector<std::string>& activation_functions = {}) const {
         const auto weights = export_layer_weights();
         const auto biases = export_layer_biases();
         std::vector<int> topology;
@@ -684,6 +1004,20 @@ public:
         out << "  \"learning_rate\": " << std::setprecision(10) << learning_rate << ",\n";
         out << "  \"hidden_width\": " << hidden_width << ",\n";
         out << "  \"hidden_layers\": " << hidden_layers << ",\n";
+        out << "  \"activation_functions\": [";
+        if (activation_functions.empty()) {
+            std::vector<std::string> default_names = default_activation_sequence(hidden_layers);
+            for (size_t i = 0; i < default_names.size(); ++i) {
+                if (i > 0) out << ", ";
+                out << "\"" << default_names[i] << "\"";
+            }
+        } else {
+            for (size_t i = 0; i < activation_functions.size(); ++i) {
+                if (i > 0) out << ", ";
+                out << "\"" << activation_functions[i] << "\"";
+            }
+        }
+        out << "],\n";
         out << "  \"topology\": [";
         for (size_t i = 0; i < topology.size(); ++i) {
             if (i > 0) out << ", ";
@@ -767,50 +1101,40 @@ public:
                 " outputs, got " + std::to_string(target.size()) + ".");
         }
 
-        // Step 1: Forward pass to get activations at all layers
-        auto activations = forward(input);
+        const auto forward_result = forward_with_logits(input);
+        const auto& activations = forward_result.activations;
+        const auto& logits = forward_result.logits;
         int num_layers = layers.size();
 
-        // Vector to store error gradients (deltas) for each layer
         std::vector<Vector> deltas(num_layers);
 
-        // --- BACKPROPAGATION STEP 1: OUTPUT LAYER ERROR ---
         const auto& output = activations.back();
         deltas.back().resize(layers.back().output_dim);
         double sample_loss = 0.0;
 
         for (int i = 0; i < layers.back().output_dim; ++i) {
             double error = output[i] - target[i];
-            sample_loss += 0.5 * error * error; // Accumulate MSE loss
-            // delta^L = (a - y) * sigmoid_derivative(z)
-            deltas.back()[i] = error * output[i] * (1.0 - output[i]);
+            sample_loss += 0.5 * error * error;
+            deltas.back()[i] = error * activation_derivative(layers.back().activation, logits.back()[i]);
         }
 
-        // --- BACKPROPAGATION STEP 2: HIDDEN LAYERS ERROR ---
-        // Propagate deltas backward from layer L-1 down to layer 0
         for (int l = num_layers - 2; l >= 0; --l) {
             deltas[l].resize(layers[l].output_dim);
             for (int i = 0; i < layers[l].output_dim; ++i) {
                 double error = 0.0;
-                // Sum error contributions from all nodes in the next layer (l+1)
                 for (int j = 0; j < layers[l + 1].output_dim; ++j) {
                     error += layers[l + 1].weights[j][i] * deltas[l + 1][j];
                 }
-                double a = activations[l + 1][i]; // Activation of current hidden layer node
-                deltas[l][i] = error * a * (1.0 - a);
+                deltas[l][i] = error * activation_derivative(layers[l].activation, logits[l + 1][i]);
             }
         }
 
-        // --- BACKPROPAGATION STEP 3: UPDATE WEIGHTS & BIASES ---
-        // Apply stochastic gradient descent updates across all parameters
         for (int l = 0; l < num_layers; ++l) {
             for (int i = 0; i < layers[l].output_dim; ++i) {
                 for (int j = 0; j < layers[l].input_dim; ++j) {
-                    // dLoss/dW_ij = delta_i^l * a_j^(l-1)
                     double grad = deltas[l][i] * activations[l][j];
                     layers[l].weights[i][j] -= learning_rate * grad;
                 }
-                // dLoss/db_i = delta_i^l
                 layers[l].biases[i] -= learning_rate * deltas[l][i];
             }
         }
@@ -818,6 +1142,397 @@ public:
         return sample_loss;
     }
 };
+
+double compute_accuracy_for_batch(const NeuralNetwork& nn, const std::vector<data_prep::Sample>& batch) {
+    if (batch.empty()) {
+        return 0.0;
+    }
+
+    size_t correct = 0;
+    for (const auto& sample : batch) {
+        const bool prediction = nn.predict(sample.features)[0] >= 0.5;
+        const bool target = sample.target >= 0.5;
+        correct += prediction == target;
+    }
+
+    return static_cast<double>(correct) / static_cast<double>(batch.size());
+}
+
+double compute_auc_for_batch(const NeuralNetwork& nn, const std::vector<data_prep::Sample>& batch) {
+    if (batch.empty()) {
+        return 0.5;
+    }
+
+    std::vector<double> scores;
+    std::vector<int> labels;
+    scores.reserve(batch.size());
+    labels.reserve(batch.size());
+
+    for (const auto& sample : batch) {
+        scores.push_back(nn.predict(sample.features)[0]);
+        labels.push_back(sample.target >= 0.5 ? 1 : 0);
+    }
+
+    return compute_auc(scores, labels);
+}
+
+double compute_auc_for_dataset(const NeuralNetwork& nn,
+                              const std::vector<data_prep::Sample>& samples,
+                              size_t start_index) {
+    if (samples.empty() || start_index >= samples.size()) {
+        return 0.5;
+    }
+
+    std::vector<double> scores;
+    std::vector<int> labels;
+    scores.reserve(samples.size() - start_index);
+    labels.reserve(samples.size() - start_index);
+
+    for (size_t i = start_index; i < samples.size(); ++i) {
+        scores.push_back(nn.predict(samples[i].features)[0]);
+        labels.push_back(samples[i].target >= 0.5 ? 1 : 0);
+    }
+
+    return compute_auc(scores, labels);
+}
+
+std::string build_batch_markdown_section(const NeuralNetwork& nn,
+                                       const std::vector<data_prep::Sample>& batch,
+                                       int epoch,
+                                       size_t batch_index) {
+    if (batch.empty()) {
+        return "";
+    }
+
+    std::ostringstream report;
+    report << "### Epoch " << epoch << " | Batch " << batch_index << "\n\n";
+
+    std::vector<double> probabilities;
+    std::vector<int> labels;
+    std::vector<double> sample_losses;
+    std::vector<std::vector<double>> layer_summaries;
+    const size_t hidden_layers = nn.get_hidden_layer_count();
+    if (hidden_layers > 0) {
+        layer_summaries.resize(hidden_layers);
+    }
+
+    for (const auto& sample : batch) {
+        const auto activations = nn.forward(sample.features);
+        const double prob = activations.back()[0];
+        const int actual = sample.target >= 0.5 ? 1 : 0;
+        const double loss = 0.5 * (prob - sample.target) * (prob - sample.target);
+        probabilities.push_back(prob);
+        labels.push_back(actual);
+        sample_losses.push_back(loss);
+
+        for (size_t layer_index = 1; layer_index < activations.size(); ++layer_index) {
+            if (layer_index - 1 < layer_summaries.size()) {
+                layer_summaries[layer_index - 1].insert(layer_summaries[layer_index - 1].end(),
+                                                        activations[layer_index].begin(),
+                                                        activations[layer_index].end());
+            }
+        }
+    }
+
+    size_t tp = 0, tn = 0, fp = 0, fn = 0;
+    for (size_t i = 0; i < probabilities.size(); ++i) {
+        const bool predicted = probabilities[i] >= 0.5;
+        const bool target = labels[i] == 1;
+        if (predicted && target) ++tp;
+        if (!predicted && !target) ++tn;
+        if (predicted && !target) ++fp;
+        if (!predicted && target) ++fn;
+    }
+
+    const double batch_accuracy = static_cast<double>(tp + tn) / static_cast<double>(probabilities.size());
+    const double batch_precision = (tp + fp == 0) ? 0.0 : static_cast<double>(tp) / static_cast<double>(tp + fp);
+    const double batch_recall = (tp + fn == 0) ? 0.0 : static_cast<double>(tp) / static_cast<double>(tp + fn);
+    const double batch_auc = compute_auc(probabilities, labels);
+    const double batch_loss = std::accumulate(sample_losses.begin(), sample_losses.end(), 0.0) / static_cast<double>(sample_losses.size());
+
+    report << "- Loss: " << std::fixed << std::setprecision(6) << batch_loss << "\n";
+    report << "- Accuracy: " << std::fixed << std::setprecision(4) << batch_accuracy << "\n";
+    report << "- Precision: " << std::fixed << std::setprecision(4) << batch_precision << "\n";
+    report << "- Recall: " << std::fixed << std::setprecision(4) << batch_recall << "\n";
+    report << "- AUC: " << std::fixed << std::setprecision(4) << batch_auc << "\n\n";
+
+    report << "#### Input snapshot (first 5 rows)\n";
+    for (size_t i = 0; i < std::min<size_t>(batch.size(), 5); ++i) {
+        const auto activations = nn.forward(batch[i].features);
+        report << "- Row " << i << " | input=" << format_vector_preview(batch[i].features, 8)
+               << " | target=" << batch[i].target
+               << " | final_output=" << std::fixed << std::setprecision(4) << activations.back()[0]
+               << " | prob=" << probabilities[i]
+               << " | loss=" << sample_losses[i] << "\n";
+        for (size_t layer_index = 1; layer_index < activations.size(); ++layer_index) {
+            report << "  - Layer " << layer_index << " output=" << format_vector_preview(activations[layer_index], 8) << "\n";
+        }
+    }
+    report << "\n";
+
+    report << "#### Hidden layer summary\n";
+    for (size_t layer_index = 0; layer_index < layer_summaries.size(); ++layer_index) {
+        std::vector<double> layer_values = layer_summaries[layer_index];
+        std::vector<double> mean_values;
+        mean_values.reserve(batch.size());
+        for (size_t row = 0; row < batch.size(); ++row) {
+            const size_t offset = row * (layer_values.size() / batch.size());
+            std::vector<double> row_values(layer_values.begin() + static_cast<std::ptrdiff_t>(offset),
+                                          layer_values.begin() + static_cast<std::ptrdiff_t>(offset + (layer_values.size() / batch.size())));
+            double row_mean = 0.0;
+            for (double value : row_values) {
+                row_mean += value;
+            }
+            mean_values.push_back(row_mean / static_cast<double>(row_values.size()));
+        }
+        report << "- Layer " << (layer_index + 1) << " mean activation=" << format_vector_preview(mean_values, 5) << "\n";
+    }
+    report << "\n";
+
+    report << "#### Final batch output\n";
+    report << "- Probabilities: " << format_vector_preview(probabilities, 12) << "\n";
+    report << "- Predicted labels: " << format_vector_preview_int(std::vector<int>(probabilities.begin(), probabilities.end()), 12) << "\n";
+    report << "\n";
+
+    report << "#### Loss graph (per-sample)\n";
+    double max_sample_loss = *std::max_element(sample_losses.begin(), sample_losses.end());
+    max_sample_loss = std::max(max_sample_loss, 1e-6);
+    for (size_t i = 0; i < sample_losses.size(); ++i) {
+        report << "- [" << std::setw(2) << i << "] " << ascii_bar(sample_losses[i], max_sample_loss, 20)
+               << " loss=" << std::fixed << std::setprecision(4) << sample_losses[i] << "\n";
+    }
+    report << "\n";
+
+    report << "#### Confusion matrix\n";
+    report << "```text\n";
+    report << "             Pred 0   Pred 1\n";
+    report << "Actual 0      " << tn << "      " << fp << "\n";
+    report << "Actual 1      " << fn << "      " << tp << "\n";
+    report << "```\n\n";
+
+    return report.str();
+}
+
+void write_run_report(const TrainingConfig& config,
+                      const std::string& run_folder,
+                      const std::vector<std::string>& batch_summary_lines,
+                      const std::vector<std::string>& batch_detail_sections,
+                      size_t train_rows,
+                      size_t validation_rows,
+                      size_t feature_count,
+                      double accuracy,
+                      double precision,
+                      double recall,
+                      double auc,
+                      const std::string& extra_summary = "") {
+    std::ofstream out(config.report_output);
+    if (!out) {
+        throw std::runtime_error("Could not open report output file: " + config.report_output);
+    }
+
+    const auto format_activation_list = [](const std::vector<std::string>& values) {
+        std::ostringstream s;
+        s << "[";
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (i > 0) s << ", ";
+            s << values[i];
+        }
+        s << "]";
+        return s.str();
+    };
+
+    out << "# Run Summary\n\n";
+    out << "## Run metadata\n";
+    out << "- Run folder: " << run_folder << "\n";
+    out << "- Mode: " << config.mode << "\n";
+    out << "- Dataset: " << config.dataset_name << "\n";
+    out << "- Train CSV: " << config.train_csv << "\n";
+    out << "- Test CSV: " << config.test_csv << "\n";
+    out << "- Target column: " << config.target_column << "\n";
+    out << "- Feature count: " << feature_count << "\n";
+    out << "- Train rows: " << train_rows << "\n";
+    out << "- Validation rows: " << validation_rows << "\n";
+    out << "- Epochs: " << config.epochs << "\n";
+    out << "- Batch size: " << config.batch_size << "\n";
+    out << "- Learning rate: " << std::fixed << std::setprecision(6) << config.learning_rate << "\n";
+    out << "- Hidden layers: " << config.hidden_layers << "\n";
+    out << "- Hidden width: " << config.hidden_width << "\n";
+    out << "- Activations: " << format_activation_list(config.activation_functions) << "\n\n";
+
+    out << "## Validation metrics\n";
+    out << "- Accuracy: " << std::fixed << std::setprecision(4) << accuracy << "\n";
+    out << "- Precision: " << std::fixed << std::setprecision(4) << precision << "\n";
+    out << "- Recall: " << std::fixed << std::setprecision(4) << recall << "\n";
+    out << "- AUC: " << std::fixed << std::setprecision(4) << auc << "\n\n";
+
+    if (!extra_summary.empty()) {
+        out << "## Notes\n";
+        out << extra_summary << "\n\n";
+    }
+
+    if (batch_summary_lines.empty()) {
+        out << "## Batch summary\n";
+        out << "- No batch summaries recorded.\n\n";
+    } else {
+        out << "## Batch summary\n";
+        for (const auto& line : batch_summary_lines) {
+            out << "- " << line << "\n";
+        }
+        out << "\n";
+    }
+
+    out << "## Detailed batch diagnostics\n\n";
+    if (batch_detail_sections.empty()) {
+        out << "No per-batch diagnostics were captured.\n";
+    } else {
+        for (const auto& section : batch_detail_sections) {
+            if (!section.empty()) {
+                out << section << "\n\n";
+            }
+        }
+    }
+    out << "\n";
+}
+
+void print_batch_analysis(const NeuralNetwork& nn,
+                         const std::vector<data_prep::Sample>& batch,
+                         int epoch,
+                         size_t batch_index,
+                         bool enabled) {
+    if (!enabled || batch.empty()) {
+        return;
+    }
+
+    std::vector<double> probabilities;
+    std::vector<int> labels;
+    std::vector<double> sample_losses;
+    std::vector<std::vector<double>> layer_summaries;
+
+    const size_t hidden_layers = nn.get_hidden_layer_count();
+    if (hidden_layers > 0) {
+        layer_summaries.resize(hidden_layers);
+    }
+
+    for (const auto& sample : batch) {
+        const auto activations = nn.forward(sample.features);
+        const double prob = activations.back()[0];
+        const int actual = sample.target >= 0.5 ? 1 : 0;
+        const double loss = 0.5 * (prob - sample.target) * (prob - sample.target);
+        probabilities.push_back(prob);
+        labels.push_back(actual);
+        sample_losses.push_back(loss);
+
+        for (size_t layer_index = 1; layer_index < activations.size(); ++layer_index) {
+            if (layer_index - 1 >= layer_summaries.size()) {
+                break;
+            }
+            layer_summaries[layer_index - 1].insert(layer_summaries[layer_index - 1].end(),
+                                                    activations[layer_index].begin(),
+                                                    activations[layer_index].end());
+        }
+    }
+
+    std::vector<double> batch_layer_means;
+    batch_layer_means.reserve(hidden_layers);
+    for (const auto& layer_vals : layer_summaries) {
+        double mean = 0.0;
+        for (double value : layer_vals) {
+            mean += value;
+        }
+        batch_layer_means.push_back(layer_vals.empty() ? 0.0 : mean / static_cast<double>(layer_vals.size()));
+    }
+
+    size_t tp = 0, tn = 0, fp = 0, fn = 0;
+    for (size_t i = 0; i < probabilities.size(); ++i) {
+        const bool predicted = probabilities[i] >= 0.5;
+        const bool target = labels[i] == 1;
+        if (predicted && target) ++tp;
+        if (!predicted && !target) ++tn;
+        if (predicted && !target) ++fp;
+        if (!predicted && target) ++fn;
+    }
+    const double batch_accuracy = static_cast<double>(tp + tn) / static_cast<double>(probabilities.size());
+    const double batch_precision = (tp + fp == 0) ? 0.0 : static_cast<double>(tp) / static_cast<double>(tp + fp);
+    const double batch_recall = (tp + fn == 0) ? 0.0 : static_cast<double>(tp) / static_cast<double>(tp + fn);
+    const double batch_auc = compute_auc(probabilities, labels);
+    const double batch_loss = std::accumulate(sample_losses.begin(), sample_losses.end(), 0.0) / static_cast<double>(sample_losses.size());
+
+    std::cout << "\n";
+    std::cout << "==============================================================\n";
+    std::cout << "                 BATCH ANALYSIS REPORT                       \n";
+    std::cout << "==============================================================\n";
+    std::vector<std::string> activation_names;
+    for (const auto& activation : nn.get_activation_sequence()) {
+        activation_names.push_back(activation_name(activation));
+    }
+    std::cout << "Activation functions per layer: [";
+    for (size_t i = 0; i < activation_names.size(); ++i) {
+        if (i > 0) std::cout << ", ";
+        std::cout << activation_names[i];
+    }
+    std::cout << "]\n";
+    std::cout << "Epoch " << epoch << " | Batch " << batch_index << " | Samples " << batch.size()
+              << " | Loss " << std::fixed << std::setprecision(6) << batch_loss
+              << " | Accuracy " << std::fixed << std::setprecision(4) << batch_accuracy * 100.0 << "%"
+              << " | AUC " << std::fixed << std::setprecision(4) << batch_auc << "\n";
+    std::cout << "--------------------------------------------------------------\n";
+
+    std::cout << "Input batch snapshot (first 5 rows):\n";
+    for (size_t i = 0; i < std::min<size_t>(batch.size(), 5); ++i) {
+        const auto activations = nn.forward(batch[i].features);
+        std::cout << "  Row " << i << " -> input=" << format_vector_preview(batch[i].features, 8)
+                  << " | target=" << batch[i].target << " | final_output=" << std::fixed << std::setprecision(4) << activations.back()[0]
+                  << " | prob=" << std::fixed << std::setprecision(4) << probabilities[i]
+                  << " | loss=" << std::fixed << std::setprecision(4) << sample_losses[i] << "\n";
+
+        for (size_t layer_index = 1; layer_index < activations.size(); ++layer_index) {
+            std::cout << "    Layer " << layer_index << " output=" << format_vector_preview(activations[layer_index], 8) << "\n";
+        }
+    }
+
+    std::cout << "Hidden layer output summary:\n";
+    for (size_t layer_index = 0; layer_index < layer_summaries.size(); ++layer_index) {
+        std::vector<double> layer_values = layer_summaries[layer_index];
+        std::vector<double> mean_values;
+        mean_values.reserve(batch.size());
+        for (size_t row = 0; row < batch.size(); ++row) {
+            const size_t offset = row * (layer_values.size() / batch.size());
+            std::vector<double> row_values(layer_values.begin() + static_cast<std::ptrdiff_t>(offset),
+                                          layer_values.begin() + static_cast<std::ptrdiff_t>(offset + (layer_values.size() / batch.size())));
+            double row_mean = 0.0;
+            for (double value : row_values) {
+                row_mean += value;
+            }
+            mean_values.push_back(row_mean / static_cast<double>(row_values.size()));
+        }
+        std::cout << "  Layer " << (layer_index + 1) << " mean activation = " << format_vector_preview(mean_values, 5)
+                  << " | batch avg = " << std::fixed << std::setprecision(4) << batch_layer_means[layer_index] << "\n";
+    }
+
+    std::vector<int> predicted_labels;
+    predicted_labels.reserve(probabilities.size());
+    for (double probability : probabilities) {
+        predicted_labels.push_back(probability >= 0.5 ? 1 : 0);
+    }
+
+    std::cout << "Final batch output probabilities:\n";
+    std::cout << "  " << format_vector_preview(probabilities, 12) << "\n";
+    std::cout << "  Predicted labels: " << format_vector_preview_int(predicted_labels, 12) << "\n";
+
+    std::cout << "Loss graph (per-sample, relative scale):\n";
+    double max_sample_loss = *std::max_element(sample_losses.begin(), sample_losses.end());
+    max_sample_loss = std::max(max_sample_loss, 1e-6);
+    for (size_t i = 0; i < sample_losses.size(); ++i) {
+        std::cout << "  [" << std::setw(2) << i << "] " << ascii_bar(sample_losses[i], max_sample_loss, 20)
+                  << " loss=" << std::fixed << std::setprecision(4) << sample_losses[i] << "\n";
+    }
+
+    std::cout << "Batch metrics:\n";
+    std::cout << "  Precision = " << std::fixed << std::setprecision(4) << batch_precision << " | Recall = " << batch_recall
+              << " | Accuracy = " << batch_accuracy << " | AUC = " << batch_auc << "\n";
+    print_confusion_matrix(tp, tn, fp, fn);
+    std::cout << "--------------------------------------------------------------\n";
+}
 
 // -----------------------------------------------------------------------------
 // main
@@ -834,11 +1549,16 @@ int main(int argc, char* argv[]) {
     std::cout << "==================================================" << std::endl;
     std::cout << "      Generic Neural Network Trainer / Evaluator    " << std::endl;
     std::cout << "==================================================" << std::endl << std::endl;
+    std::cout << "Per-batch diagnostics: ON" << std::endl;
 
     try {
         TrainingConfig config;
 
-        std::string config_path = "config.json";
+        std::string config_path = "config/config.json";
+        if (!std::filesystem::exists(config_path) && std::filesystem::exists("config.json")) {
+            config_path = "config.json";
+        }
+
         if (std::filesystem::exists(config_path)) {
             apply_json_config(config_path, config);
         }
@@ -846,47 +1566,20 @@ int main(int argc, char* argv[]) {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--help") {
-                std::cout << "Usage: neural_net.exe [--config path] [--mode trainval|test|predict] [--train path] [--test path] [--epochs N] [--batch-size N] [--lr value] [--hidden-width N] [--hidden-layers N] [--exclude time|operational|numeric] [--output path] [--model-output path]" << std::endl;
+                std::cout << "Usage: neural_net.exe [--config path]" << std::endl;
+                std::cout << "All runtime parameters are stored in the JSON config file." << std::endl;
                 return 0;
             }
             if (arg == "--config" && i + 1 < argc) {
                 config_path = argv[++i];
                 apply_json_config(config_path, config);
-            } else if (arg == "--mode" && i + 1 < argc) {
-                config.mode = argv[++i];
-            } else if (arg == "--data-dir" && i + 1 < argc) {
-                config.data_dir = argv[++i];
-            } else if (arg == "--dataset" && i + 1 < argc) {
-                config.dataset_name = argv[++i];
-            } else if (arg == "--train" && i + 1 < argc) {
-                config.train_csv = argv[++i];
-            } else if (arg == "--test" && i + 1 < argc) {
-                config.test_csv = argv[++i];
-            } else if (arg == "--max-samples" && i + 1 < argc) {
-                config.max_samples = std::stoull(argv[++i]);
-            } else if (arg == "--epochs" && i + 1 < argc) {
-                config.epochs = std::stoi(argv[++i]);
-            } else if (arg == "--batch-size" && i + 1 < argc) {
-                config.batch_size = std::stoi(argv[++i]);
-            } else if (arg == "--lr" && i + 1 < argc) {
-                config.learning_rate = std::stod(argv[++i]);
-            } else if (arg == "--hidden-width" && i + 1 < argc) {
-                config.hidden_width = std::stoi(argv[++i]);
-            } else if (arg == "--hidden-layers" && i + 1 < argc) {
-                config.hidden_layers = std::stoi(argv[++i]);
-            } else if (arg == "--exclude" && i + 1 < argc) {
-                config.excluded_group = argv[++i];
-            } else if (arg == "--output" && i + 1 < argc) {
-                config.prediction_output = argv[++i];
-            } else if (arg == "--model-output" && i + 1 < argc) {
-                config.model_output = argv[++i];
             } else if (!arg.empty() && arg[0] == '-') {
-                throw std::runtime_error("Unknown argument: " + arg);
+                throw std::runtime_error("Unsupported CLI argument: " + arg + ". All parameters must be set in the JSON config file.");
             }
         }
 
         if (config.schema.empty()) {
-            config.schema = data_prep::get_default_railway_schema();
+            config.schema = data_prep::get_default_example_schema();
         }
         if (!config.target_column.empty()) {
             config.schema.target_column = config.target_column;
@@ -948,6 +1641,7 @@ int main(int argc, char* argv[]) {
         if (config.hidden_layers < 1) {
             throw std::invalid_argument("hidden_layers must be >= 1");
         }
+        config.activation_functions = normalize_activation_sequence(config.hidden_layers, config.activation_functions);
         if (config.batch_size < 1) {
             throw std::invalid_argument("batch_size must be >= 1");
         }
@@ -970,12 +1664,13 @@ int main(int argc, char* argv[]) {
             }
             topology.push_back(1);
 
-            NeuralNetwork nn(topology);
+            NeuralNetwork nn(topology, convert_to_activation_types(config.activation_functions));
             const auto& train_samples = train_prepared.samples;
             const auto& test_samples = test_prepared.samples;
             const size_t validation_start = train_prepared.validation_start;
 
             std::cout << "Mode: " << config.mode << std::endl;
+            std::cout << "Run folder: " << std::filesystem::path(config.report_output).parent_path().string() << std::endl;
             std::cout << "Train data: " << config.train_csv << std::endl;
             std::cout << "Test data:  " << config.test_csv << std::endl;
             std::cout << "Train rows: " << train_samples.size() << " (" << validation_start
@@ -987,7 +1682,16 @@ int main(int argc, char* argv[]) {
                       << " | Batch size: " << config.batch_size
                       << " | Learning rate: " << config.learning_rate
                       << " | Hidden layers: " << config.hidden_layers
-                      << " | Hidden width: " << config.hidden_width << std::endl << std::endl;
+                      << " | Hidden width: " << config.hidden_width
+                      << " | Activations: [";
+            for (size_t i = 0; i < config.activation_functions.size(); ++i) {
+                if (i > 0) std::cout << ", ";
+                std::cout << config.activation_functions[i];
+            }
+            std::cout << "]" << std::endl << std::endl;
+
+            std::vector<std::string> batch_summary_lines;
+            std::vector<std::string> batch_detail_sections;
 
             for (int epoch = 1; epoch <= config.epochs; ++epoch) {
                 double total_loss = 0.0;
@@ -996,11 +1700,31 @@ int main(int argc, char* argv[]) {
                 for (size_t batch_start = 0; batch_start < validation_start; batch_start += static_cast<size_t>(config.batch_size)) {
                     const size_t batch_end = std::min(validation_start, batch_start + static_cast<size_t>(config.batch_size));
                     double batch_loss = 0.0;
-
+                    std::vector<data_prep::Sample> batch_samples;
                     for (size_t row = batch_start; row < batch_end; ++row) {
+                        batch_samples.push_back(train_samples[row]);
                         batch_loss += nn.train_sample(
                             train_samples[row].features, {train_samples[row].target}, config.learning_rate);
                         ++processed_rows;
+                    }
+
+                    if (config.debug_batches) {
+                        print_batch_analysis(nn, batch_samples, epoch, batch_start / static_cast<size_t>(config.batch_size), true);
+                        const std::string batch_md = build_batch_markdown_section(nn, batch_samples, epoch, batch_start / static_cast<size_t>(config.batch_size));
+                        if (!batch_md.empty()) {
+                            batch_detail_sections.push_back(batch_md);
+                        }
+                    }
+
+                    if (!batch_samples.empty()) {
+                        const double batch_accuracy = compute_accuracy_for_batch(nn, batch_samples);
+                        const double batch_auc = compute_auc_for_batch(nn, batch_samples);
+                        std::ostringstream summary;
+                        summary << "Epoch " << epoch << " | Batch " << (batch_start / static_cast<size_t>(config.batch_size))
+                                << " | Loss " << std::fixed << std::setprecision(6) << (batch_loss / static_cast<double>(batch_samples.size()))
+                                << " | Acc " << std::fixed << std::setprecision(4) << batch_accuracy
+                                << " | AUC " << std::fixed << std::setprecision(4) << batch_auc;
+                        batch_summary_lines.push_back(summary.str());
                     }
 
                     if (processed_rows > 0) {
@@ -1065,16 +1789,23 @@ int main(int argc, char* argv[]) {
             std::cout << "Delayed precision: " << 100.0 * precision << "%" << std::endl;
             std::cout << "Delayed recall: " << 100.0 * recall << "%" << std::endl;
 
-            nn.export_model(config.model_output,
-                            train_prepared.feature_names,
-                            config.schema.target_column,
-                            config.train_csv,
-                            config.excluded_group,
-                            config.epochs,
-                            config.hidden_width,
-                            config.hidden_layers,
-                            config.learning_rate);
-            std::cout << "Model export: " << config.model_output << std::endl;
+            const double final_accuracy = 100.0 * correct / test_size;
+            const double final_precision = precision;
+            const double final_recall = recall;
+            const double final_auc = compute_auc_for_dataset(nn, test_samples);
+            write_run_report(config,
+                             std::filesystem::path(config.report_output).parent_path().string(),
+                             batch_summary_lines,
+                             batch_detail_sections,
+                             train_samples.size(),
+                             test_samples.size(),
+                             train_prepared.feature_names.size(),
+                             final_accuracy / 100.0,
+                             final_precision,
+                             final_recall,
+                             final_auc,
+                             "This run produced predictions in the timestamped run folder, and no model_export artifact was created.");
+            std::cout << "Report: " << config.report_output << std::endl;
             return 0;
         }
 
@@ -1089,9 +1820,12 @@ int main(int argc, char* argv[]) {
         }
         topology.push_back(1);
 
-        NeuralNetwork nn(topology);
+        std::vector<std::string> batch_summary_lines;
+        std::vector<std::string> batch_detail_sections;
+        NeuralNetwork nn(topology, convert_to_activation_types(config.activation_functions));
 
         std::cout << "Mode: TRAIN/VALIDATION" << std::endl;
+        std::cout << "Run folder: " << std::filesystem::path(config.report_output).parent_path().string() << std::endl;
         std::cout << "Data: " << config.train_csv << std::endl;
         std::cout << "Rows: " << samples.size() << " (" << validation_start
               << " train, " << samples.size() - validation_start
@@ -1101,7 +1835,13 @@ int main(int argc, char* argv[]) {
                   << " | Batch size: " << config.batch_size
                   << " | Learning rate: " << config.learning_rate
                   << " | Hidden layers: " << config.hidden_layers
-                  << " | Hidden width: " << config.hidden_width << std::endl << std::endl;
+                  << " | Hidden width: " << config.hidden_width
+                  << " | Activations: [";
+        for (size_t i = 0; i < config.activation_functions.size(); ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << config.activation_functions[i];
+        }
+        std::cout << "]" << std::endl << std::endl;
 
         for (int epoch = 1; epoch <= config.epochs; ++epoch) {
             double total_loss = 0.0;
@@ -1110,11 +1850,32 @@ int main(int argc, char* argv[]) {
             for (size_t batch_start = 0; batch_start < validation_start; batch_start += static_cast<size_t>(config.batch_size)) {
                 const size_t batch_end = std::min(validation_start, batch_start + static_cast<size_t>(config.batch_size));
                 double batch_loss = 0.0;
+                std::vector<data_prep::Sample> batch_samples;
 
                 for (size_t row = batch_start; row < batch_end; ++row) {
+                    batch_samples.push_back(samples[row]);
                     batch_loss += nn.train_sample(
                         samples[row].features, {samples[row].target}, config.learning_rate);
                     ++processed_rows;
+                }
+
+                if (config.debug_batches) {
+                    print_batch_analysis(nn, batch_samples, epoch, batch_start / static_cast<size_t>(config.batch_size), true);
+                    const std::string batch_md = build_batch_markdown_section(nn, batch_samples, epoch, batch_start / static_cast<size_t>(config.batch_size));
+                    if (!batch_md.empty()) {
+                        batch_detail_sections.push_back(batch_md);
+                    }
+                }
+
+                if (!batch_samples.empty()) {
+                    const double batch_accuracy = compute_accuracy_for_batch(nn, batch_samples);
+                    const double batch_auc = compute_auc_for_batch(nn, batch_samples);
+                    std::ostringstream summary;
+                    summary << "Epoch " << epoch << " | Batch " << (batch_start / static_cast<size_t>(config.batch_size))
+                            << " | Loss " << std::fixed << std::setprecision(6) << (batch_loss / static_cast<double>(batch_samples.size()))
+                            << " | Acc " << std::fixed << std::setprecision(4) << batch_accuracy
+                            << " | AUC " << std::fixed << std::setprecision(4) << batch_auc;
+                    batch_summary_lines.push_back(summary.str());
                 }
 
                 if (processed_rows > 0) {
@@ -1159,16 +1920,19 @@ int main(int argc, char* argv[]) {
         std::cout << "Delayed precision: " << 100.0 * precision << "%" << std::endl;
         std::cout << "Delayed recall: " << 100.0 * recall << "%" << std::endl;
 
-        nn.export_model(config.model_output,
-                        prepared.feature_names,
-                        config.schema.target_column,
-                        config.train_csv,
-                        config.excluded_group,
-                        config.epochs,
-                        config.hidden_width,
-                        config.hidden_layers,
-                        config.learning_rate);
-        std::cout << "Model export: " << config.model_output << std::endl;
+        write_run_report(config,
+                         std::filesystem::path(config.report_output).parent_path().string(),
+                         batch_summary_lines,
+                         batch_detail_sections,
+                         validation_start,
+                         samples.size() - validation_start,
+                         prepared.feature_names.size(),
+                         100.0 * correct / validation_size,
+                         precision,
+                         recall,
+                         compute_auc_for_dataset(nn, samples, validation_start),
+                         "This run used a validation split and generated a markdown summary in the timestamped run folder. No model_export artifact was created.");
+        std::cout << "Report: " << config.report_output << std::endl;
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << std::endl;

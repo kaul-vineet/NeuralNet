@@ -1,0 +1,35 @@
+{
+    // This is a neutral template for a new dataset.
+    // Copy it to config/config.json for a real run.
+    // The live config file is intentionally ignored by git so local dataset paths stay private.
+    // Fill in the actual feature/target names for your dataset before training.
+    "mode": "trainval",
+    "data_dir": "data",
+    "dataset_name": "your_dataset",
+    "train_csv": "data/your_dataset.csv",
+    "test_csv": "data/your_dataset_validation.csv",
+    "target_column": "target_label",
+    // Keep these arrays empty until you know the exact schema for your dataset.
+    // The safest default is to declare only the columns you are sure about.
+    "binary_columns": [],
+    "cyclical_columns": [],
+    "cyclical_periods": [],
+    "continuous_columns": [],
+    "categorical_columns": [],
+    "ignore_columns": [
+        "id"
+    ],
+    "max_samples": 10000,
+    "epochs": 20,
+    "batch_size": 32,
+    "lr": 0.01,
+    "hidden_width": 8,
+    "hidden_layers": 1,
+    "activation_functions": [
+        "relu",
+        "sigmoid"
+    ],
+    "excluded_group": "",
+    "prediction_output": "predictions.csv",
+    "report_output": "report.md"
+}

@@ -13,73 +13,36 @@
 namespace data_prep {
 
 // -----------------------------------------------------------------------------
-// Field map for the railway example dataset.
+// Example field map for a generic tabular dataset.
 //
-// This acts like a dictionary for the project. Each row says:
-//   - which CSV column it refers to
-//   - what logical category that column belongs to
-//   - whether the field is a feature, target, leakage signal, or an identifier to ignore
-//
-// This is the human-readable metadata behind the schema-driven pipeline.
+// This is a metadata example only. The real project logic is schema-driven and
+// should be provided by DatasetSchema for the actual dataset in use. The goal here
+// is to illustrate the pattern without baking any one dataset into the code.
 // -----------------------------------------------------------------------------
-std::vector<FieldAssignment> get_railway_field_map() {
+std::vector<FieldAssignment> get_example_field_map() {
     return {
-        {"journey_id", "identifier", "unused_in_v1"},
-        {"train_number", "identifier", "unused_in_v1"},
-        {"train_type", "categorical", "feature"},
-        {"departure_date", "identifier", "unused_in_v1"},
-        {"year", "unused", "unused_in_v1"},
-        {"month", "cyclical", "feature"},
-        {"day_of_week", "cyclical", "feature"},
-        {"departure_hour", "cyclical", "feature"},
+        {"customer_id", "identifier", "unused"},
+        {"event_date", "identifier", "unused"},
+        {"event_month", "cyclical", "feature"},
+        {"event_day_of_week", "cyclical", "feature"},
+        {"event_hour", "cyclical", "feature"},
         {"is_weekend", "binary", "feature"},
-        {"is_night_departure", "binary", "feature"},
-        {"is_peak_hour", "binary", "feature"},
-        {"is_festival_season", "binary", "feature"},
-        {"season", "categorical", "feature"},
-        {"zone", "unused", "unused_in_v1"},
-        {"zone_abbr", "categorical", "feature"},
-        {"source_station_category", "categorical", "feature"},
-        {"destination_station_category", "categorical", "feature"},
-        {"zone_congestion_index", "continuous", "feature"},
-        {"zone_fog_index", "continuous", "feature"},
-        {"distance_km", "continuous", "feature"},
-        {"num_scheduled_stops", "continuous", "feature"},
-        {"scheduled_travel_hours", "continuous", "feature"},
-        {"track_doubled", "binary", "feature"},
-        {"is_hdn_route", "binary", "feature"},
-        {"traction_type", "categorical", "feature"},
-        {"is_electrified", "binary", "feature"},
-        {"psr_count", "continuous", "feature"},
-        {"is_circular_route", "binary", "feature"},
-        {"is_monsoon_season", "binary", "feature"},
-        {"is_fog_risk", "binary", "feature"},
-        {"fog_risk_score", "continuous", "feature"},
-        {"season_severity_score", "continuous", "feature"},
-        {"loco_age_years", "continuous", "feature"},
-        {"coach_age_years", "continuous", "feature"},
-        {"has_lhb_coaches", "binary", "feature"},
-        {"is_rake_shared", "binary", "feature"},
-        {"maintenance_score", "continuous", "feature"},
-        {"seat_utilisation_pct", "continuous", "feature"},
-        {"is_overloaded", "binary", "feature"},
-        {"late_incoming_rake", "binary", "feature"},
-        {"is_special_train", "binary", "feature"},
-        {"route_historical_ontime_pct", "continuous", "feature"},
-        {"primary_delay_cause", "leakage", "do_not_use_as_feature"},
-        {"delay_minutes", "leakage", "do_not_use_as_feature"},
-        {"is_delayed", "target", "target_label"}
+        {"amount", "continuous", "feature"},
+        {"region", "categorical", "feature"},
+        {"channel", "categorical", "feature"},
+        {"is_priority_customer", "binary", "feature"},
+        {"target_label", "target", "target"}
     };
 }
 
 // -----------------------------------------------------------------------------
-// Default railway schema.
+// Example dataset schema.
 //
-// This is the project’s example schema. It tells the generic pipeline how to
-// interpret the railway CSV file without hardcoding logic in the training phase.
-// You can copy this pattern to build a schema for another dataset.
+// This is a concrete example of how a schema is defined for a real tabular data
+// source. The pipeline itself is generic: you can create a different DatasetSchema
+// for any csv file and reuse the same training flow without changing the code.
 // -----------------------------------------------------------------------------
-DatasetSchema get_default_railway_schema() {
+DatasetSchema get_default_example_schema() {
     DatasetSchema schema;
     schema.target_column = "is_delayed";
     schema.binary_columns = {
@@ -104,6 +67,14 @@ DatasetSchema get_default_railway_schema() {
     };
     schema.ignore_columns = {"journey_id", "train_number", "departure_date", "year", "zone"};
     return schema;
+}
+
+std::vector<FieldAssignment> get_legacy_field_map() {
+    return get_example_field_map();
+}
+
+DatasetSchema get_default_legacy_schema() {
+    return get_default_example_schema();
 }
 
 namespace {
@@ -131,19 +102,19 @@ std::vector<double> normalize_periods(const DatasetSchema& schema, size_t count)
 // ordered list. We group the columns into categories so the preprocessing logic
 // can handle them consistently.
 //
-// binary_names: 0/1 flags such as is_weekend or is_overloaded
-// cyclical_names: time-like values that wrap around (month, weekday, hour)
-// continuous_names: numeric signals with a scale, such as distance or score
+// binary_names: 0/1 flags such as yes/no indicators
+// cyclical_names: time-like values that wrap around, such as month or hour
+// continuous_names: numeric measurements with a scale, such as cost or distance
 // categorical_names: text labels that are converted to one-hot indicators
 
 // A struct groups several related values into one record. This represents one
 // row from the CSV after we have parsed it into typed fields.
 //
 // - binary: all 0/1 flags for the row
-// - cyclical: month, weekday, and hour values captured as numeric angles
+// - cyclical: time-like values captured as numeric angles
 // - continuous: real-valued measurements like distance or score
-// - categorical: text labels such as train_type or zone_abbr
-// - target: the correct output label, typically is_delayed
+// - categorical: text labels such as region or channel
+// - target: the correct output label for the row
 struct RawSample {
     std::vector<double> binary;
     std::array<double, 3> cyclical;
@@ -431,13 +402,22 @@ PreparedData prepare_data(const std::string& csv_path,
     return prepared;
 }
 
-PreparedData prepare_railway_data(const std::string& csv_path,
-                                  size_t max_samples,
-                                  unsigned int random_seed,
-                                  const FeatureSettings& settings,
-                                  bool use_validation_split,
-                                  bool require_target) {
-    return prepare_data(csv_path, get_default_railway_schema(), max_samples, random_seed, settings, use_validation_split, require_target);
+PreparedData prepare_dataset_data(const std::string& csv_path,
+                                 size_t max_samples,
+                                 unsigned int random_seed,
+                                 const FeatureSettings& settings,
+                                 bool use_validation_split,
+                                 bool require_target) {
+    return prepare_data(csv_path, get_default_example_schema(), max_samples, random_seed, settings, use_validation_split, require_target);
+}
+
+PreparedData prepare_legacy_data(const std::string& csv_path,
+                                size_t max_samples,
+                                unsigned int random_seed,
+                                const FeatureSettings& settings,
+                                bool use_validation_split,
+                                bool require_target) {
+    return prepare_dataset_data(csv_path, max_samples, random_seed, settings, use_validation_split, require_target);
 }
 
 } // namespace data_prep

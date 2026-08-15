@@ -460,7 +460,7 @@ int main(int argc, char* argv[]) {
         const std::string csv_path = argc > 1 ? argv[1] : "indian-railways-predict-train-delay/ir_train.csv";
         const size_t max_rows = argc > 2 ? std::stoull(argv[2]) : 10000;
 
-        const auto prepared = data_prep::prepare_railway_data(csv_path, max_rows);
+        const auto prepared = data_prep::prepare_legacy_data(csv_path, max_rows);
         const std::vector<data_prep::Sample>& training = prepared.samples;
         const size_t training_size = prepared.validation_start;
 
