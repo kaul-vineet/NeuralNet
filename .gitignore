@@ -1,0 +1,23 @@
+# Build outputs
+build/
+*.exe
+*.obj
+*.o
+*.dll
+*.ilk
+*.pdb
+
+# Local editor output
+.vs/
+.vscode/
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# Logs
+*.log
+
+# Optional local config
+*.user
+*.suo
