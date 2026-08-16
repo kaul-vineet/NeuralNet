@@ -40,9 +40,12 @@ C:\self\neural
 │       └── .gitkeep
 ├── build/
 │   └── neural_net.exe
-├── local/
-│   └── local-only run artifacts and generated records
-└── .git/
+├── runs/
+│   └── timestamped experiment folders such as:
+│       └── 20260815_183835_example_project/
+│           └── report.md
+├── .git/
+└── .vscode/
 ```
 
 Notes:
@@ -51,8 +54,9 @@ Notes:
 - public headers are under [include](include)
 - runtime config lives under [config](config)
 - raw dataset files are kept under [data](data)
-- generated artifacts and local experiment records should stay under [local](local)
-- the repo root remains minimal and clean
+- generated experiment artifacts are stored under [runs](runs)
+- the repo root stays minimal and clean
+- timestamped run folders are intentionally kept out of Git by the ignore rules
 
 ---
 
@@ -92,6 +96,8 @@ All runtime parameters must be set in the JSON config file. The default config i
 ```
 
 The CLI is intentionally minimal. Do not pass model, training, or batch settings as flags; set them in the JSON and keep all experiments reproducible.
+
+Generated reports and batch outputs are written to timestamped folders under [runs](runs). This keeps the root directory clean and makes each experiment easy to review and compare.
 
 Valid modes in the JSON are:
 
@@ -193,7 +199,7 @@ data/
 .\build\neural_net.exe --config config\config.json
 ```
 
-7. Keep all generated files in [local](local) rather than writing them to the repo root.
+7. Keep all generated files in [runs](runs) rather than writing them to the repo root.
 
 Do not invent column names that are not present in the CSV. Do not change the training code unless the dataset format is fundamentally different.
 

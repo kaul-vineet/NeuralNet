@@ -17,6 +17,8 @@ data/processed/*
 
 # Local generated project records and run artifacts
 local/
+runs/
+[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]_*
 *.csv
 
 # Local editor output
